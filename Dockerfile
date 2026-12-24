@@ -5,6 +5,12 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
 
+COPY client/package*.json ./client/
+RUN npm --prefix client ci
+
+COPY client ./client
+RUN npm --prefix client run build && rm -rf client/node_modules
+
 COPY src ./src
 RUN mkdir -p /app/data
 

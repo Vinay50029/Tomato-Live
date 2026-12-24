@@ -42,7 +42,15 @@ export class RateLimiter {
   async check(req, res) {
     if (!this.enabled) return;
     const reqPath = (req.originalUrl || req.url).split('?')[0];
-    if (reqPath === '/health' || reqPath.startsWith('/docs')) return;
+    if (
+      reqPath === '/' ||
+      reqPath === '/index.html' ||
+      reqPath.startsWith('/assets/') ||
+      reqPath === '/health' ||
+      reqPath.startsWith('/docs')
+    ) {
+      return;
+    }
 
     const limit = this.getLimitForPath(reqPath);
     const authHeader = req.headers.authorization;
