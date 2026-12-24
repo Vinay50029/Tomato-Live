@@ -1,0 +1,162 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import cors from 'cors';
+import express from 'express';
+import { Redis } from 'ioredis';
+import swaggerUi from 'swagger-ui-express';
+import { loadConfig } from './config.js';
+import { AppDatabase } from './db/database.js';
+import { DispatchQueue } from './dispatch/queue.js';
+import { DispatchWorker } from './dispatch/worker.js';
+import { AppError, formatError } from './errors.js';
+import { MemoryLocationStore } from './location/memoryStore.js';
+import { RedisLocationStore } from './location/redisStore.js';
+import { RateLimiter } from './middleware/rateLimit.js';
+import { openApiSpec } from './openapi.js';
+import { OrderService } from './orders/service.js';
+import { PaymentService } from './payments/service.js';
+import { RealtimeHub } from './realtime/hub.js';
+import { createAuthRouter } from './routes/auth.js';
+import { createEvalRouter } from './routes/eval.js';
+import { createOpsRouter } from './routes/ops.js';
+import { createOrderRouter } from './routes/orders.js';
+import { createPaymentRouter } from './routes/payments.js';
+import { createRiderRouter } from './routes/riders.js';
+import { createSupportRouter } from './routes/support.js';
+import { SupportAgent } from './support/agent.js';
+
+export async function buildApp(configOverrides = {}) {
+  const config = loadConfig(configOverrides);
+  const app = express();
+  app.set('etag', false);
+
+  app.use(cors());
+
+  const appDb = new AppDatabase(config.dbPath);
+
+  let rateLimitRedis;
+  let locationStore;
+  if (config.redisUrl) {
+    locationStore = new RedisLocationStore(config.redisUrl, config.riderOfflineTtlMs);
+    rateLimitRedis = new Redis(config.redisUrl, { maxRetriesPerRequest: 2 });
+  } else {
+    locationStore = new MemoryLocationStore(config.riderOfflineTtlMs);
+  }
+
+  const realtimeHub = new RealtimeHub();
+  const dispatchQueue = new DispatchQueue(appDb.db);
+  const dispatchWorker = new DispatchWorker(
+    appDb,
+    locationStore,
+    dispatchQueue,
+    realtimeHub,
+    config
+  );
+  const orderService = new OrderService(appDb, locationStore, dispatchQueue, realtimeHub);
+  const paymentService = new PaymentService(appDb, config);
+  const supportAgent = new SupportAgent(appDb, locationStore, config);
+  const rateLimiter = new RateLimiter({
+    enabled: config.rateLimitEnabled,
+    windowMs: config.rateLimitWindowMs,
+    maxRequests: config.rateLimitMaxRequests,
+    redis: rateLimitRedis,
+  });
+
+  app.use(rateLimiter.middleware());
+
+  // Serve Live UI static assets at /
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  app.use(express.static(path.join(__dirname, '..', 'public')));
+
+  // OpenAPI JSON spec & Swagger UI at /docs
+  app.get('/docs/json', (_req, res) => {
+    res.json(openApiSpec);
+  });
+  app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
+
+  // Mount payment webhook BEFORE express.json() so HMAC verification always receives exact raw body bytes
+  app.use(createPaymentRouter({ paymentService }));
+
+  app.use(express.json({ limit: '1mb' }));
+
+  app.use(createAuthRouter({ appDb, config }));
+  app.use(createEvalRouter({ appDb, locationStore, paymentService, config }));
+  app.use(createOrderRouter({ orderService, realtimeHub, config }));
+  app.use(createRiderRouter({ appDb, locationStore, dispatchWorker, realtimeHub, config }));
+  app.use(createSupportRouter({ supportAgent, config }));
+  app.use(
+    createOpsRouter({
+      appDb,
+      locationStore,
+      dispatchQueue,
+      dispatchWorker,
+      realtimeHub,
+      config,
+    })
+  );
+
+  // 404 handler
+  app.use((req, res) => {
+    res.status(404).json(formatError('NOT_FOUND', `Route ${req.method} ${req.originalUrl} not found`));
+  });
+
+  // Consistent error handler
+  app.use((err, _req, res, _next) => {
+    if (err instanceof AppError) {
+      return res.status(err.statusCode).json(err.toJSON());
+    }
+    if (err instanceof SyntaxError && err.status === 400) {
+      return res.status(400).json(formatError('INVALID_JSON', 'Malformed JSON request body'));
+    }
+    const status = err.statusCode || err.status || 500;
+    const code =
+      status === 400
+        ? 'BAD_REQUEST'
+        : status === 401
+          ? 'UNAUTHORIZED'
+          : status === 403
+            ? 'FORBIDDEN'
+            : status === 404
+              ? 'NOT_FOUND'
+              : status === 429
+                ? 'RATE_LIMIT_EXCEEDED'
+                : 'INTERNAL_ERROR';
+    return res.status(status).json(formatError(code, err.message || 'Internal server error'));
+  });
+
+  dispatchWorker.start();
+
+  let httpServer = null;
+  const listen = (port = config.port, host = config.host) =>
+    new Promise((resolve, reject) => {
+      httpServer = app.listen(port, host, () => resolve(httpServer));
+      httpServer.on('error', reject);
+    });
+
+  const close = async () => {
+    dispatchWorker.stop();
+    realtimeHub.closeAll();
+    rateLimiter.close();
+    if (httpServer) {
+      await new Promise((resolve) => httpServer.close(resolve));
+    }
+    await locationStore.close();
+    if (rateLimitRedis) {
+      await rateLimitRedis.quit();
+    }
+    appDb.close();
+  };
+
+  return {
+    app,
+    config,
+    appDb,
+    locationStore,
+    dispatchQueue,
+    dispatchWorker,
+    realtimeHub,
+    rateLimiter,
+    listen,
+    close,
+  };
+}
