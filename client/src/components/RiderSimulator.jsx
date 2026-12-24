@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Bike, CheckCircle2, MapPin, Navigation, PackageCheck } from 'lucide-react';
-import { apiFetch, stepToward } from '../api.js';
+import { apiFetch, haversineKm, stepLinearKm } from '../api.js';
 
 export default function RiderSimulator({
   riders = [],
@@ -28,8 +28,8 @@ export default function RiderSimulator({
   if (riders.length === 0) {
     return (
       <div className="card">
-        <h2 className="card-title">Rider App Simulator</h2>
-        <p className="muted">Initialize the demo fleet first to test incoming 30s offers, capacity limits, GPS movement, and delivery completion.</p>
+        <h2 className="card-title">Fleet &amp; Rider Inspector</h2>
+        <p className="muted">Initialize the live fleet first to inspect all riders, capacity slots, 30s offer countdowns, and batching.</p>
       </div>
     );
   }
@@ -46,15 +46,15 @@ export default function RiderSimulator({
       onToast('error', 'Order coordinates missing');
       return;
     }
-    const next = stepToward(rider.lat, rider.lng, target.lat, target.lng, 0.35);
+    const next = stepLinearKm(rider.lat, rider.lng, target.lat, target.lng, 0.25);
     try {
       await apiFetch(`/api/riders/${rider.id}/location`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${rider.token}` },
-        body: JSON.stringify({ lat: next.lat, lng: next.lng, speed_kmh: 28 }),
+        body: JSON.stringify({ lat: next.lat, lng: next.lng, speed_kmh: 30 }),
       });
       onRiderMoved(rider.id, next.lat, next.lng);
-      onToast('info', `GPS ping sent for ${rider.id}`);
+      onToast('info', next.arrived ? 'Rider arrived at target!' : `GPS ping sent (${next.remainingKm} km left)`);
     } catch (err) {
       onToast('error', err.message);
     }
@@ -72,8 +72,8 @@ export default function RiderSimulator({
           </span>
         </div>
 
-        <div className="stack-sm">
-          <label htmlFor="rider-select" className="muted">Active Rider Profile</label>
+        <div className="field">
+          <label htmlFor="rider-select">Select Rider</label>
           <select
             id="rider-select"
             className="select"
@@ -127,7 +127,7 @@ export default function RiderSimulator({
                     <div className="progress-fill" style={{ width: `${pct}%` }} />
                   </div>
                   <div className="card-head">
-                    <span className="muted">{off.distance_km ?? 0} km away</span>
+                    <span className="muted">{off.distance_km ?? 0} km from restaurant</span>
                     <button
                       type="button"
                       className="btn btn-emerald btn-sm"
@@ -149,52 +149,72 @@ export default function RiderSimulator({
         </h2>
         <div className="scroll-list">
           {activeOrders.length === 0 ? (
-            <p className="muted">Accept an incoming offer to pick up and deliver orders.</p>
+            <p className="muted">Accept an offer to control pickup and delivery legs.</p>
           ) : (
-            activeOrders.map((ord) => (
-              <div
-                key={ord.id}
-                className="stack-sm"
-                style={{
-                  padding: '0.8rem',
-                  borderRadius: '10px',
-                  border: '1px solid var(--border)',
-                  background: 'var(--surface-elevated)',
-                }}
-              >
-                <div className="card-head">
-                  <strong className="mono">{ord.id}</strong>
-                  <span className="badge badge-sky">{ord.status}</span>
-                </div>
-                <div className="row-wrap">
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => moveTowardOrder(ord)}
-                  >
-                    <Navigation size={13} /> Ping GPS Step
-                  </button>
-                  {ord.status === 'READY' && (
+            activeOrders.map((ord) => {
+              const distToRest = ord.pickup_location
+                ? haversineKm(rider.lat, rider.lng, ord.pickup_location.lat, ord.pickup_location.lng)
+                : 0;
+              const distToDrop = ord.dropoff_location
+                ? haversineKm(rider.lat, rider.lng, ord.dropoff_location.lat, ord.dropoff_location.lng)
+                : 0;
+              const atRest = distToRest <= 0.08;
+              const atDrop = distToDrop <= 0.08;
+
+              return (
+                <div
+                  key={ord.id}
+                  className="stack-sm"
+                  style={{
+                    padding: '0.8rem',
+                    borderRadius: '10px',
+                    border: '1px solid var(--border)',
+                    background: 'var(--surface-elevated)',
+                  }}
+                >
+                  <div className="card-head">
+                    <strong className="mono">{ord.id}</strong>
+                    <span className="badge badge-sky">{ord.status}</span>
+                  </div>
+                  <div className="muted tabular" style={{ fontSize: '0.78rem' }}>
+                    {ord.status === 'READY'
+                      ? `Leg 1: ${distToRest.toFixed(2)} km to Restaurant`
+                      : `Leg 2: ${distToDrop.toFixed(2)} km to Customer`}
+                  </div>
+                  <div className="row-wrap">
                     <button
                       type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => onOrderTransition(ord.id, 'PICKED_UP', rider.token)}
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => moveTowardOrder(ord)}
                     >
-                      Mark PICKED_UP
+                      <Navigation size={13} /> Move Step (250m)
                     </button>
-                  )}
-                  {ord.status === 'PICKED_UP' && (
-                    <button
-                      type="button"
-                      className="btn btn-emerald btn-sm"
-                      onClick={() => onOrderTransition(ord.id, 'DELIVERED', rider.token)}
-                    >
-                      Mark DELIVERED
-                    </button>
-                  )}
+                    {ord.status === 'READY' && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={!atRest}
+                        title={atRest ? 'Pick up order' : 'Move rider to restaurant first'}
+                        onClick={() => onOrderTransition(ord.id, 'PICKED_UP', rider.token)}
+                      >
+                        Mark PICKED_UP
+                      </button>
+                    )}
+                    {ord.status === 'PICKED_UP' && (
+                      <button
+                        type="button"
+                        className="btn btn-emerald btn-sm"
+                        disabled={!atDrop}
+                        title={atDrop ? 'Deliver order' : 'Move rider to customer dropoff first'}
+                        onClick={() => onOrderTransition(ord.id, 'DELIVERED', rider.token)}
+                      >
+                        Mark DELIVERED
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

@@ -2,12 +2,13 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bike,
-  Bot,
+  CheckCircle2,
   CreditCard,
   ExternalLink,
   Flame,
   Layers,
   MapPin,
+  Navigation,
   Play,
   Plus,
   Radio,
@@ -16,7 +17,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { apiFetch, stepToward } from './api.js';
+import { apiFetch, haversineKm, stepLinearKm } from './api.js';
 import BurstLab from './components/BurstLab.jsx';
 import CityRadarMap from './components/CityRadarMap.jsx';
 import CustomerTracker from './components/CustomerTracker.jsx';
@@ -24,15 +25,21 @@ import RiderSimulator from './components/RiderSimulator.jsx';
 
 const CITY_CENTER = { lat: 12.9716, lng: 77.5946 };
 
+const DROPOFF_PRESETS = [
+  { label: 'Indiranagar', lat: 12.9784, lng: 77.6085 },
+  { label: 'Koramangala', lat: 12.9585, lng: 77.6095 },
+  { label: 'MG Road', lat: 12.9756, lng: 77.5982 },
+  { label: 'Malleshwaram', lat: 12.9845, lng: 77.5785 },
+];
+
 const TABS = [
-  { id: 'ops', label: 'Ops Radar & Dispatch', icon: Layers },
-  { id: 'tracker', label: 'Customer Tracker & AI', icon: Bot },
-  { id: 'rider', label: 'Rider App Simulator', icon: Bike },
+  { id: 'live', label: 'Guided Live Demo', icon: Layers },
+  { id: 'fleet', label: 'Fleet & Rider Console', icon: Bike },
   { id: 'burst', label: 'Concurrency Burst Lab', icon: Flame },
 ];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('ops');
+  const [activeTab, setActiveTab] = useState('live');
   const [health, setHealth] = useState({
     status: 'connecting',
     location_backend: '...',
@@ -48,7 +55,11 @@ export default function App() {
   const [offersByRider, setOffersByRider] = useState({});
   const [sseEventsByOrder, setSseEventsByOrder] = useState({});
   const [autoPilot, setAutoPilot] = useState(false);
+  const [drivingOrderId, setDrivingOrderId] = useState(null);
+  const [nowMs, setNowMs] = useState(Date.now());
 
+  // Fixed user-plotted dropoff location (user can click map, use presets, or type lat/lng)
+  const [pinnedDropoff, setPinnedDropoff] = useState({ lat: 12.9784, lng: 77.6085 });
   const [restId, setRestId] = useState('');
   const [itemName, setItemName] = useState('Truffle Margherita Pizza');
   const [itemPrice, setItemPrice] = useState(349);
@@ -57,6 +68,7 @@ export default function App() {
   const sseRef = useRef(null);
   const ordersRef = useRef(orders);
   const actorsRef = useRef(actors);
+  const driveTimerRef = useRef(null);
   ordersRef.current = orders;
   actorsRef.current = actors;
 
@@ -83,6 +95,11 @@ export default function App() {
     return () => clearInterval(t);
   }, [refreshHealth]);
 
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 500);
+    return () => clearInterval(t);
+  }, []);
+
   const upsertOrder = useCallback((updated) => {
     setOrders((prev) => {
       const idx = prev.findIndex((o) => o.id === updated.id);
@@ -91,6 +108,17 @@ export default function App() {
       copy[idx] = updated;
       return copy;
     });
+  }, []);
+
+  const updateRiderLocalCoords = useCallback((riderId, lat, lng) => {
+    setActors((prev) =>
+      prev
+        ? {
+            ...prev,
+            riders: prev.riders.map((r) => (r.id === riderId ? { ...r, lat, lng } : r)),
+          }
+        : prev
+    );
   }, []);
 
   const pollAllOffers = useCallback(async () => {
@@ -115,13 +143,13 @@ export default function App() {
   useEffect(() => {
     if (!actors) return;
     pollAllOffers();
-    const t = setInterval(pollAllOffers, 1000);
+    const t = setInterval(pollAllOffers, 800);
     return () => clearInterval(t);
   }, [actors, pollAllOffers]);
 
-  // Subscribe to SSE for currently selected order
   const selectedOrder = orders.find((o) => o.id === selectedOrderId) || null;
 
+  // Subscribe to SSE for currently selected order
   useEffect(() => {
     if (sseRef.current) {
       sseRef.current.close();
@@ -155,17 +183,11 @@ export default function App() {
         )
       );
       if (evt.rider_location && evt.assigned_rider_id) {
-        setActors((prev) => {
-          if (!prev) return prev;
-          return {
-            ...prev,
-            riders: prev.riders.map((r) =>
-              r.id === evt.assigned_rider_id
-                ? { ...r, lat: evt.rider_location.lat, lng: evt.rider_location.lng }
-                : r
-            ),
-          };
-        });
+        updateRiderLocalCoords(
+          evt.assigned_rider_id,
+          evt.rider_location.lat,
+          evt.rider_location.lng
+        );
       }
     };
     sseRef.current = es;
@@ -173,9 +195,21 @@ export default function App() {
       es.close();
       sseRef.current = null;
     };
-  }, [selectedOrderId, actors?.customers]);
+  }, [selectedOrderId, actors?.customers, updateRiderLocalCoords]);
+
+  const stopManualDrive = useCallback(() => {
+    if (driveTimerRef.current) {
+      clearInterval(driveTimerRef.current);
+      driveTimerRef.current = null;
+    }
+    setDrivingOrderId(null);
+  }, []);
+
+  useEffect(() => () => stopManualDrive(), [stopManualDrive]);
 
   const initFleet = async () => {
+    stopManualDrive();
+    setAutoPilot(false);
     try {
       const created = await apiFetch('/api/eval/actors', {
         method: 'POST',
@@ -192,7 +226,7 @@ export default function App() {
       setOrders([]);
       setSelectedOrderId(null);
       setSseEventsByOrder({});
-      pushToast('success', 'Spawned 8 riders (cap=2), 3 restaurants, and 3 customers');
+      pushToast('success', 'Fleet initialized: 8 riders (cap=2), 3 restaurants, 3 customers');
       refreshHealth();
     } catch (err) {
       pushToast('error', err.message);
@@ -215,14 +249,14 @@ export default function App() {
           restaurant_id: rest.id,
           items: [{ name: itemName || 'Chef Special', quantity: 1, price: Number(itemPrice || 250) }],
           delivery_location: {
-            lat: Number((rest.lat + (Math.random() - 0.5) * 0.022).toFixed(6)),
-            lng: Number((rest.lng + (Math.random() - 0.5) * 0.022).toFixed(6)),
+            lat: Number(pinnedDropoff.lat),
+            lng: Number(pinnedDropoff.lng),
           },
         }),
       });
       upsertOrder(ord);
       setSelectedOrderId(ord.id);
-      pushToast('success', `Order ${ord.id} placed (₹${ord.total})`);
+      pushToast('success', `Order ${ord.id} placed for pinned dropoff (${pinnedDropoff.lat.toFixed(4)}, ${pinnedDropoff.lng.toFixed(4)})`);
     } catch (err) {
       pushToast('error', err.message);
     }
@@ -235,7 +269,7 @@ export default function App() {
         body: JSON.stringify({ order_id: order.id, amount: order.total }),
       });
       upsertOrder({ ...order, payment_status: 'SUCCEEDED' });
-      pushToast('success', `Payment webhook verified for ${order.id}`);
+      pushToast('success', `Signed payment webhook verified for ${order.id}`);
     } catch (err) {
       pushToast('error', err.message);
     }
@@ -271,25 +305,59 @@ export default function App() {
         headers: { Authorization: `Bearer ${rider.token}` },
       });
       upsertOrder(res.order);
-      pushToast('success', `Rider ${rider.id.slice(-4)} accepted ${res.order_id.slice(-6)}`);
+      pushToast('success', `Rider ${rider.id.slice(-4)} accepted offer for ${res.order_id.slice(-6)}`);
       await pollAllOffers();
     } catch (err) {
       pushToast('error', err.message);
     }
   };
 
-  const updateRiderLocalCoords = useCallback((riderId, lat, lng) => {
-    setActors((prev) =>
-      prev
-        ? {
-            ...prev,
-            riders: prev.riders.map((r) => (r.id === riderId ? { ...r, lat, lng } : r)),
-          }
-        : prev
-    );
-  }, []);
+  // Smoothly drives assigned rider along the exact active leg (Leg 1: Rider -> Restaurant, Leg 2: Rider -> Customer)
+  const startSmoothDriveLeg = (order) => {
+    stopManualDrive();
+    if (!order?.assigned_rider_id) return;
+    setDrivingOrderId(order.id);
 
-  // Auto-Pilot: automatically advances pending orders, accepts offers, moves riders along routes, and delivers!
+    driveTimerRef.current = setInterval(async () => {
+      const latestOrder = ordersRef.current.find((o) => o.id === order.id);
+      const latestRider = actorsRef.current?.riders.find(
+        (r) => r.id === latestOrder?.assigned_rider_id
+      );
+      if (
+        !latestOrder ||
+        !latestRider ||
+        latestOrder.status === 'DELIVERED' ||
+        latestOrder.status === 'CANCELLED'
+      ) {
+        stopManualDrive();
+        return;
+      }
+
+      const target =
+        latestOrder.status === 'PICKED_UP'
+          ? latestOrder.dropoff_location
+          : latestOrder.pickup_location;
+      const next = stepLinearKm(latestRider.lat, latestRider.lng, target.lat, target.lng, 0.2);
+
+      await apiFetch(`/api/riders/${latestRider.id}/location`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${latestRider.token}` },
+        body: JSON.stringify({ lat: next.lat, lng: next.lng, speed_kmh: 30 }),
+      }).catch(() => {});
+      updateRiderLocalCoords(latestRider.id, next.lat, next.lng);
+
+      if (next.arrived) {
+        stopManualDrive();
+        if (latestOrder.status === 'READY') {
+          pushToast('success', 'Rider arrived at restaurant! Click "Pick Up Food (PICKED_UP)".');
+        } else if (latestOrder.status === 'PICKED_UP') {
+          pushToast('success', 'Rider arrived at customer dropoff! Click "Complete Delivery".');
+        }
+      }
+    }, 450);
+  };
+
+  // Auto-Pilot: executes every stage sequentially with realistic 2-leg rider movement
   useEffect(() => {
     if (!autoPilot || !actors) return;
     const timer = setInterval(async () => {
@@ -297,7 +365,6 @@ export default function App() {
       const currentOrders = ordersRef.current;
       if (!currentActors) return;
 
-      // 1. Auto-pay, accept, and mark READY
       for (const ord of currentOrders) {
         if (ord.status === 'PLACED' && ord.payment_status !== 'SUCCEEDED') {
           await apiFetch('/api/eval/simulate-payment', {
@@ -328,7 +395,6 @@ export default function App() {
         }
       }
 
-      // 2. Auto-accept rider offers
       for (const r of currentActors.riders) {
         const { offers } = await apiFetch(`/api/riders/${r.id}/offers`, {
           headers: { Authorization: `Bearer ${r.token}` },
@@ -342,13 +408,12 @@ export default function App() {
         }
       }
 
-      // 3. Move assigned riders toward pickup or dropoff & complete milestones
       for (const ord of ordersRef.current) {
         if (!ord.assigned_rider_id || ord.status === 'DELIVERED' || ord.status === 'CANCELLED') continue;
         const rider = currentActors.riders.find((r) => r.id === ord.assigned_rider_id);
         if (!rider) continue;
         const target = ord.status === 'PICKED_UP' ? ord.dropoff_location : ord.pickup_location;
-        const next = stepToward(rider.lat, rider.lng, target.lat, target.lng, 0.35);
+        const next = stepLinearKm(rider.lat, rider.lng, target.lat, target.lng, 0.25);
 
         await apiFetch(`/api/riders/${rider.id}/location`, {
           method: 'POST',
@@ -373,11 +438,66 @@ export default function App() {
           if (up) upsertOrder(up);
         }
       }
-    }, 900);
+    }, 650);
     return () => clearInterval(timer);
   }, [autoPilot, actors, upsertOrder, updateRiderLocalCoords]);
 
-  const totalPendingOffers = Object.values(offersByRider).reduce((sum, list) => sum + list.length, 0);
+  // Collect inline offers for the selected order so user/interviewer never has to hunt tabs
+  const selectedOrderOffers = [];
+  if (selectedOrder && actors) {
+    for (const rider of actors.riders) {
+      for (const off of offersByRider[rider.id] || []) {
+        if (off.order_id === selectedOrder.id) {
+          selectedOrderOffers.push({ rider, off });
+        }
+      }
+    }
+  }
+
+  const assignedRiderObj =
+    selectedOrder?.assigned_rider_id && actors
+      ? actors.riders.find((r) => r.id === selectedOrder.assigned_rider_id)
+      : null;
+
+  const distToRestKm =
+    assignedRiderObj && selectedOrder?.pickup_location
+      ? haversineKm(
+          assignedRiderObj.lat,
+          assignedRiderObj.lng,
+          selectedOrder.pickup_location.lat,
+          selectedOrder.pickup_location.lng
+        )
+      : null;
+
+  const distToCustomerKm =
+    assignedRiderObj && selectedOrder?.dropoff_location
+      ? haversineKm(
+          assignedRiderObj.lat,
+          assignedRiderObj.lng,
+          selectedOrder.dropoff_location.lat,
+          selectedOrder.dropoff_location.lng
+        )
+      : null;
+
+  // Determine current walkthrough step (1..6)
+  let currentStep = 1;
+  if (actors) currentStep = 2;
+  if (selectedOrder) {
+    if (selectedOrder.status === 'PLACED' && selectedOrder.payment_status !== 'SUCCEEDED') currentStep = 3;
+    else if (selectedOrder.status === 'PLACED' || selectedOrder.status === 'ACCEPTED') currentStep = 4;
+    else if (selectedOrder.status === 'READY' && !selectedOrder.assigned_rider_id) currentStep = 5;
+    else if (selectedOrder.status === 'READY' || selectedOrder.status === 'PICKED_UP') currentStep = 6;
+    else if (selectedOrder.status === 'DELIVERED') currentStep = 7;
+  }
+
+  const guideSteps = [
+    { num: 1, title: 'Initialize Fleet' },
+    { num: 2, title: 'Pin Map & Place Order' },
+    { num: 3, title: 'Pay (Signed Webhook)' },
+    { num: 4, title: 'Restaurant Ready' },
+    { num: 5, title: 'Rider Accepts (30s)' },
+    { num: 6, title: '2-Leg Ride & Deliver' },
+  ];
 
   return (
     <>
@@ -389,7 +509,7 @@ export default function App() {
           <div>
             <h1 className="brand-title">Tomato Live</h1>
             <div className="brand-sub">
-              Real-Time Dispatch, GPS Telemetry &amp; Grounded AI Support
+              Real-Time Dispatch, Two-Leg GPS Routing &amp; Grounded AI Support
             </div>
           </div>
         </div>
@@ -408,8 +528,44 @@ export default function App() {
       </header>
 
       <main className="shell">
-        {/* KPI Telemetry Strip */}
-        <section className="kpi-grid" aria-label="Operational telemetry">
+        {/* Guided Evaluator Banner */}
+        <section className="guide-bar" aria-label="Guided demo walkthrough">
+          <div className="card-head">
+            <strong style={{ fontSize: '0.86rem' }}>
+              Interactive Walkthrough — Follow the highlighted step (or toggle Auto-Pilot):
+            </strong>
+            <div className="row-wrap">
+              <button type="button" className="btn btn-primary btn-sm" onClick={initFleet}>
+                <Zap size={14} /> {actors ? 'Reset Demo Fleet' : 'Step 1: Initialize Live Fleet'}
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${autoPilot ? 'btn-emerald' : 'btn-ghost'}`}
+                disabled={!actors}
+                onClick={() => {
+                  stopManualDrive();
+                  setAutoPilot((v) => !v);
+                }}
+              >
+                {autoPilot ? <><Square size={13} /> Stop Auto-Pilot</> : <><Play size={13} /> Auto-Pilot Demo</>}
+              </button>
+            </div>
+          </div>
+          <div className="guide-steps">
+            {guideSteps.map((s) => {
+              const cls = currentStep > s.num ? 'done' : currentStep === s.num ? 'active' : '';
+              return (
+                <div key={s.num} className={`guide-step ${cls}`}>
+                  <span className="guide-num">{currentStep > s.num ? '✓' : s.num}</span>
+                  <span>{s.title}</span>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* KPI Strip */}
+        <section className="kpi-grid" aria-label="Live metrics">
           <div className="kpi-card">
             <div>
               <div className="kpi-label">Online Riders</div>
@@ -426,7 +582,7 @@ export default function App() {
           </div>
           <div className="kpi-card">
             <div>
-              <div className="kpi-label">Live SSE Streams</div>
+              <div className="kpi-label">Active SSE Streams</div>
               <div className="kpi-val tabular">{health.active_sse_streams}</div>
             </div>
             <div className="kpi-icon"><Radio size={18} color="#a78bfa" /></div>
@@ -440,35 +596,7 @@ export default function App() {
           </div>
         </section>
 
-        {/* Fleet Initialization & Auto-Pilot Bar */}
-        <section className="card" aria-label="Demo controls">
-          <div className="card-head">
-            <div className="row-wrap">
-              <button type="button" className="btn btn-primary" onClick={initFleet}>
-                <Zap size={15} /> {actors ? 'Reset Demo Fleet' : 'Initialize Live Fleet (8 Riders, 3 Restaurants)'}
-              </button>
-              <button
-                type="button"
-                className={`btn ${autoPilot ? 'btn-emerald' : 'btn-ghost'}`}
-                disabled={!actors}
-                onClick={() => setAutoPilot((v) => !v)}
-              >
-                {autoPilot ? <><Square size={14} /> Stop Auto-Pilot</> : <><Play size={14} /> Enable Auto-Pilot</>}
-              </button>
-            </div>
-            <div className="row-wrap">
-              {actors ? (
-                <span className="badge badge-emerald">
-                  Fleet Active: {actors.riders.length} riders · {orders.length} orders · {totalPendingOffers} pending offers
-                </span>
-              ) : (
-                <span className="muted">Works immediately in incognito — no login required.</span>
-              )}
-            </div>
-          </div>
-        </section>
-
-        {/* Accessible Tabs */}
+        {/* Clean Tabs */}
         <div className="tabs-bar">
           <div role="tablist" aria-label="Workspace views" className="tablist">
             {TABS.map((t) => {
@@ -490,174 +618,357 @@ export default function App() {
           </div>
         </div>
 
-        {/* Tab 1: Ops Radar & Order Dispatch */}
-        <div role="tabpanel" aria-labelledby="tab-ops" hidden={activeTab !== 'ops'}>
-          <div className="grid-ops">
-            <CityRadarMap
-              center={CITY_CENTER}
-              restaurants={actors?.restaurants || []}
-              riders={actors?.riders || []}
-              orders={orders}
-              selectedOrderId={selectedOrderId}
-              onSelectOrder={setSelectedOrderId}
-            />
+        {/* Main All-In-One Guided View */}
+        <div role="tabpanel" aria-labelledby="tab-live" hidden={activeTab !== 'live'}>
+          <div className="stack-md">
+            <div className="grid-main">
+              {/* Left: Click-to-Pin Interactive Radar Map */}
+              <CityRadarMap
+                center={CITY_CENTER}
+                restaurants={actors?.restaurants || []}
+                riders={actors?.riders || []}
+                orders={orders}
+                selectedOrderId={selectedOrderId}
+                pinnedDropoff={pinnedDropoff}
+                onPinDropoff={(pt) => {
+                  setPinnedDropoff(pt);
+                  pushToast('info', `Customer dropoff pinned at (${pt.lat.toFixed(4)}, ${pt.lng.toFixed(4)})`);
+                }}
+                onSelectOrder={setSelectedOrderId}
+              />
 
-            <div className="stack-md">
-              {/* Place Order Card */}
-              <div className="card">
-                <div className="card-head">
-                  <h2 className="card-title"><UtensilsCrossed size={16} color="#f59e0b" /> Create Order</h2>
-                </div>
-                <form className="stack-sm" onSubmit={createOrder}>
-                  <select
-                    className="select"
-                    disabled={!actors}
-                    value={restId}
-                    onChange={(e) => setRestId(e.target.value)}
-                    aria-label="Select restaurant"
-                  >
-                    {!actors && <option>Initialize fleet first...</option>}
-                    {actors?.restaurants.map((r, i) => (
-                      <option key={r.id} value={r.id}>
-                        Restaurant #{i + 1} ({r.id})
-                      </option>
-                    ))}
-                  </select>
-                  <div className="row-wrap">
-                    <input
-                      className="input"
-                      style={{ flex: '2 1 160px' }}
-                      value={itemName}
-                      onChange={(e) => setItemName(e.target.value)}
-                      placeholder="Dish name"
-                      aria-label="Dish name"
-                    />
-                    <input
-                      className="input tabular"
-                      style={{ flex: '1 1 80px' }}
-                      type="number"
-                      min="1"
-                      value={itemPrice}
-                      onChange={(e) => setItemPrice(e.target.value)}
-                      aria-label="Price"
-                    />
+              {/* Right: Guided Order Creation + Single-Screen Dispatch & Ride Control */}
+              <div className="stack-md">
+                {/* Place Order Card with Fixed User-Pinned Dropoff */}
+                <div className={`card ${currentStep === 2 ? 'card-highlight' : ''}`}>
+                  <div className="card-head">
+                    <h2 className="card-title">
+                      <UtensilsCrossed size={16} color="#f59e0b" /> Place Order (Fixed Customer Pin)
+                    </h2>
+                    <span className="badge badge-sky">Step 2</span>
                   </div>
-                  <button type="submit" className="btn btn-primary" disabled={!actors}>
-                    <Plus size={15} /> Place Order (Idempotent)
-                  </button>
-                </form>
-              </div>
+                  <form className="stack-sm" onSubmit={createOrder}>
+                    <div className="field">
+                      <label htmlFor="order-restaurant">Restaurant</label>
+                      <select
+                        id="order-restaurant"
+                        className="select"
+                        disabled={!actors}
+                        value={restId}
+                        onChange={(e) => setRestId(e.target.value)}
+                      >
+                        {!actors && <option>Click "Step 1: Initialize Live Fleet" above...</option>}
+                        {actors?.restaurants.map((r, i) => (
+                          <option key={r.id} value={r.id}>
+                            Restaurant #{i + 1} ({r.lat.toFixed(4)}, {r.lng.toFixed(4)})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
 
-              {/* Active Orders & Selected Controls */}
-              <div className="card">
-                <div className="card-head">
-                  <h2 className="card-title">Orders ({orders.length})</h2>
-                  {selectedOrder && (
-                    <span className="badge badge-sky tabular">
-                      ETA: {selectedOrder.eta_minutes}m
-                    </span>
-                  )}
+                    <div className="row-wrap">
+                      <div className="field" style={{ flex: '2 1 150px' }}>
+                        <label htmlFor="order-item">Dish</label>
+                        <input
+                          id="order-item"
+                          className="input"
+                          value={itemName}
+                          onChange={(e) => setItemName(e.target.value)}
+                          required
+                        />
+                      </div>
+                      <div className="field" style={{ flex: '1 1 85px' }}>
+                        <label htmlFor="order-price">Total (₹)</label>
+                        <input
+                          id="order-price"
+                          className="input tabular"
+                          type="number"
+                          min="1"
+                          value={itemPrice}
+                          onChange={(e) => setItemPrice(e.target.value)}
+                          required
+                        />
+                      </div>
+                    </div>
+
+                    <div className="field">
+                      <label>Customer Delivery Dropoff (click map or pick preset)</label>
+                      <div className="row-wrap">
+                        <input
+                          className="input mono tabular"
+                          style={{ flex: '1 1 110px' }}
+                          type="number"
+                          step="0.0001"
+                          value={pinnedDropoff.lat}
+                          aria-label="Dropoff latitude"
+                          onChange={(e) =>
+                            setPinnedDropoff((p) => ({ ...p, lat: Number(e.target.value) }))
+                          }
+                        />
+                        <input
+                          className="input mono tabular"
+                          style={{ flex: '1 1 110px' }}
+                          type="number"
+                          step="0.0001"
+                          value={pinnedDropoff.lng}
+                          aria-label="Dropoff longitude"
+                          onChange={(e) =>
+                            setPinnedDropoff((p) => ({ ...p, lng: Number(e.target.value) }))
+                          }
+                        />
+                      </div>
+                      <div className="row-wrap" style={{ marginBlockStart: '0.25rem' }}>
+                        {DROPOFF_PRESETS.map((preset) => (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => setPinnedDropoff({ lat: preset.lat, lng: preset.lng })}
+                          >
+                            <MapPin size={11} /> {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <button type="submit" className="btn btn-primary" disabled={!actors}>
+                      <Plus size={15} /> Place Order at Pinned Location
+                    </button>
+                  </form>
                 </div>
 
-                <div className="scroll-list">
-                  {orders.length === 0 ? (
-                    <p className="muted">No orders placed yet. Create an order above to watch live dispatch.</p>
+                {/* Guided Active Order Workflow Card (Payment -> Ready -> Inline 30s Offer -> 2-Leg Drive) */}
+                <div className={`card ${currentStep >= 3 && currentStep <= 6 ? 'card-highlight' : ''}`}>
+                  <div className="card-head">
+                    <h2 className="card-title">Active Order Control</h2>
+                    {orders.length > 0 && (
+                      <span className="badge badge-sky">{orders.length} order(s)</span>
+                    )}
+                  </div>
+
+                  {orders.length > 1 && (
+                    <div className="scroll-list" style={{ maxBlockSize: '120px' }}>
+                      {orders.map((ord) => (
+                        <button
+                          key={ord.id}
+                          type="button"
+                          className={`order-row ${ord.id === selectedOrderId ? 'selected' : ''}`}
+                          onClick={() => setSelectedOrderId(ord.id)}
+                        >
+                          <span className="mono" style={{ fontSize: '0.78rem' }}>{ord.id}</span>
+                          <span className="badge badge-sky">{ord.status}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {!selectedOrder ? (
+                    <p className="muted">Place an order above to step through Payment, Dispatch, and Live 2-Leg Delivery.</p>
                   ) : (
-                    orders.map((ord) => (
-                      <button
-                        key={ord.id}
-                        type="button"
-                        className={`order-row ${ord.id === selectedOrderId ? 'selected' : ''}`}
-                        onClick={() => setSelectedOrderId(ord.id)}
-                      >
-                        <div>
-                          <div className="mono" style={{ fontSize: '0.82rem', fontWeight: 700 }}>{ord.id}</div>
-                          <div className="muted" style={{ fontSize: '0.75rem' }}>
-                            ₹{ord.total} · Pay: {ord.payment_status} · Rider: {ord.assigned_rider_id ? ord.assigned_rider_id.slice(-4) : '—'}
-                          </div>
-                        </div>
+                    <div className="stack-sm">
+                      <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
+                        <span className="mono" style={{ fontSize: '0.8rem' }}>{selectedOrder.id}</span>
                         <div className="row-wrap">
-                          {ord.dispatch_strategy === 'ROUTE_BATCH' && (
-                            <span className="badge badge-violet">BATCH</span>
-                          )}
-                          <span
-                            className={`badge ${
-                              ord.status === 'DELIVERED'
-                                ? 'badge-emerald'
-                                : ord.status === 'READY' || ord.status === 'PICKED_UP'
-                                  ? 'badge-sky'
-                                  : 'badge-amber'
-                            }`}
-                          >
-                            {ord.status}
+                          <span className="badge">{selectedOrder.status}</span>
+                          <span className={`badge ${selectedOrder.payment_status === 'SUCCEEDED' ? 'badge-emerald' : 'badge-amber'}`}>
+                            Pay: {selectedOrder.payment_status}
                           </span>
                         </div>
-                      </button>
-                    ))
+                      </div>
+
+                      {/* Step 3: Payment */}
+                      {selectedOrder.status === 'PLACED' && selectedOrder.payment_status !== 'SUCCEEDED' && (
+                        <button
+                          type="button"
+                          className="btn btn-emerald"
+                          onClick={() => simulatePayment(selectedOrder)}
+                        >
+                          <CreditCard size={15} /> Step 3: Pay Order (Signed Webhook)
+                        </button>
+                      )}
+
+                      {/* Step 4a: Restaurant Accept */}
+                      {selectedOrder.status === 'PLACED' && selectedOrder.payment_status === 'SUCCEEDED' && (
+                        <button
+                          type="button"
+                          className="btn btn-sky"
+                          onClick={() => transitionOrder(selectedOrder.id, 'ACCEPTED')}
+                        >
+                          Step 4a: Restaurant Accepts Order
+                        </button>
+                      )}
+
+                      {/* Step 4b: Restaurant Ready -> Async Dispatch */}
+                      {selectedOrder.status === 'ACCEPTED' && (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => transitionOrder(selectedOrder.id, 'READY')}
+                        >
+                          Step 4b: Mark Food READY (Notify Nearest Rider)
+                        </button>
+                      )}
+
+                      {/* Step 5: Inline 30s Rider Offers RIGHT HERE */}
+                      {selectedOrder.status === 'READY' && !selectedOrder.assigned_rider_id && (
+                        <div
+                          className="stack-sm"
+                          style={{
+                            padding: '0.75rem',
+                            borderRadius: '10px',
+                            border: '1px solid rgba(245,158,11,0.5)',
+                            background: 'rgba(245,158,11,0.08)',
+                          }}
+                        >
+                          <strong style={{ fontSize: '0.85rem' }}>
+                            Step 5: Nearest Rider Notified (30s Window)
+                          </strong>
+                          {selectedOrderOffers.length === 0 ? (
+                            <span className="muted">Dispatch worker searching for nearest free rider...</span>
+                          ) : (
+                            selectedOrderOffers.map(({ rider, off }) => {
+                              const remainingMs = Math.max(0, off.expires_at - nowMs);
+                              const pct = Math.min(100, (remainingMs / 30_000) * 100);
+                              return (
+                                <div key={off.offer_id} className="stack-sm">
+                                  <div className="card-head">
+                                    <span style={{ fontSize: '0.82rem' }}>
+                                      Rider <strong>{rider.id}</strong> ({off.distance_km ?? 0} km from restaurant)
+                                    </span>
+                                    <span className="badge badge-amber tabular">
+                                      {Math.ceil(remainingMs / 1000)}s left
+                                    </span>
+                                  </div>
+                                  <div className="progress-track">
+                                    <div className="progress-fill" style={{ width: `${pct}%` }} />
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className="btn btn-emerald"
+                                    onClick={() => acceptOffer(rider, off.offer_id)}
+                                  >
+                                    <CheckCircle2 size={15} /> Accept Offer as {rider.id.slice(-4)}
+                                  </button>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+
+                      {/* Step 6a: Leg 1 (Rider -> Restaurant) */}
+                      {selectedOrder.status === 'READY' && selectedOrder.assigned_rider_id && (
+                        <div
+                          className="stack-sm"
+                          style={{
+                            padding: '0.75rem',
+                            borderRadius: '10px',
+                            border: '1px solid rgba(56,189,248,0.45)',
+                            background: 'rgba(56,189,248,0.08)',
+                          }}
+                        >
+                          <div className="card-head">
+                            <strong style={{ fontSize: '0.85rem' }}>
+                              Leg 1: Rider → Restaurant
+                            </strong>
+                            <span className="badge badge-amber tabular">
+                              {distToRestKm !== null ? `${distToRestKm.toFixed(2)} km away` : ''}
+                            </span>
+                          </div>
+                          <div className="row-wrap">
+                            {distToRestKm !== null && distToRestKm > 0.08 ? (
+                              <button
+                                type="button"
+                                className="btn btn-sky"
+                                disabled={drivingOrderId === selectedOrder.id}
+                                onClick={() => startSmoothDriveLeg(selectedOrder)}
+                              >
+                                <Navigation size={14} />{' '}
+                                {drivingOrderId === selectedOrder.id
+                                  ? 'Driving to Restaurant...'
+                                  : 'Step 6a: Drive Rider to Restaurant'}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-emerald"
+                                onClick={() => transitionOrder(selectedOrder.id, 'PICKED_UP')}
+                              >
+                                <CheckCircle2 size={15} /> Arrived! Pick Up Food (PICKED_UP)
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Step 6b: Leg 2 (Restaurant / Rider -> Customer Dropoff) */}
+                      {selectedOrder.status === 'PICKED_UP' && (
+                        <div
+                          className="stack-sm"
+                          style={{
+                            padding: '0.75rem',
+                            borderRadius: '10px',
+                            border: '1px solid rgba(16,185,129,0.5)',
+                            background: 'rgba(16,185,129,0.09)',
+                          }}
+                        >
+                          <div className="card-head">
+                            <strong style={{ fontSize: '0.85rem' }}>
+                              Leg 2: Rider → Customer Dropoff
+                            </strong>
+                            <span className="badge badge-emerald tabular">
+                              {distToCustomerKm !== null ? `${distToCustomerKm.toFixed(2)} km away` : ''}
+                            </span>
+                          </div>
+                          <div className="row-wrap">
+                            {distToCustomerKm !== null && distToCustomerKm > 0.08 ? (
+                              <button
+                                type="button"
+                                className="btn btn-sky"
+                                disabled={drivingOrderId === selectedOrder.id}
+                                onClick={() => startSmoothDriveLeg(selectedOrder)}
+                              >
+                                <Navigation size={14} />{' '}
+                                {drivingOrderId === selectedOrder.id
+                                  ? 'Delivering to Customer...'
+                                  : 'Step 6b: Drive Rider to Customer Pin'}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-emerald"
+                                onClick={() => transitionOrder(selectedOrder.id, 'DELIVERED')}
+                              >
+                                <CheckCircle2 size={15} /> Arrived! Complete Delivery (DELIVERED)
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {selectedOrder.status === 'DELIVERED' && (
+                        <div className="badge badge-emerald" style={{ justifySelf: 'start', padding: '0.45rem 0.8rem' }}>
+                          ✓ Order Delivered to Pinned Location!
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
-
-                {selectedOrder && (
-                  <div className="row-wrap" style={{ paddingBlockStart: '0.35rem', borderBlockStart: '1px solid var(--border)' }}>
-                    <button
-                      type="button"
-                      className="btn btn-emerald btn-sm"
-                      disabled={selectedOrder.payment_status === 'SUCCEEDED'}
-                      onClick={() => simulatePayment(selectedOrder)}
-                    >
-                      <CreditCard size={13} /> Pay Webhook
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      disabled={selectedOrder.status !== 'PLACED' || selectedOrder.payment_status !== 'SUCCEEDED'}
-                      onClick={() => transitionOrder(selectedOrder.id, 'ACCEPTED')}
-                    >
-                      ACCEPTED
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      disabled={selectedOrder.status !== 'ACCEPTED'}
-                      onClick={() => transitionOrder(selectedOrder.id, 'READY')}
-                    >
-                      READY (Dispatch)
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      disabled={selectedOrder.status !== 'READY' || !selectedOrder.assigned_rider_id}
-                      onClick={() => transitionOrder(selectedOrder.id, 'PICKED_UP')}
-                    >
-                      PICKED_UP
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      disabled={selectedOrder.status !== 'PICKED_UP'}
-                      onClick={() => transitionOrder(selectedOrder.id, 'DELIVERED')}
-                    >
-                      DELIVERED
-                    </button>
-                  </div>
-                )}
               </div>
             </div>
+
+            {/* Live Customer Tracker, SSE Stream & Grounded AI Support right on the main page */}
+            <CustomerTracker
+              order={selectedOrder}
+              customerToken={actors?.customers?.[0]?.token}
+              sseEvents={selectedOrderId ? sseEventsByOrder[selectedOrderId] || [] : []}
+              onToast={pushToast}
+            />
           </div>
         </div>
 
-        {/* Tab 2: Customer Tracker & Grounded AI Copilot */}
-        <div role="tabpanel" aria-labelledby="tab-tracker" hidden={activeTab !== 'tracker'}>
-          <CustomerTracker
-            order={selectedOrder}
-            customerToken={actors?.customers?.[0]?.token}
-            sseEvents={selectedOrderId ? sseEventsByOrder[selectedOrderId] || [] : []}
-            onToast={pushToast}
-          />
-        </div>
-
-        {/* Tab 3: Rider App Simulator */}
-        <div role="tabpanel" aria-labelledby="tab-rider" hidden={activeTab !== 'rider'}>
+        {/* Tab 2: Fleet & Rider Console */}
+        <div role="tabpanel" aria-labelledby="tab-fleet" hidden={activeTab !== 'fleet'}>
           <RiderSimulator
             riders={actors?.riders || []}
             orders={orders}
@@ -669,7 +980,7 @@ export default function App() {
           />
         </div>
 
-        {/* Tab 4: Live Concurrency Burst Lab */}
+        {/* Tab 3: Concurrency Burst Lab */}
         <div role="tabpanel" aria-labelledby="tab-burst" hidden={activeTab !== 'burst'}>
           <BurstLab
             onToast={pushToast}
@@ -681,7 +992,7 @@ export default function App() {
         </div>
       </main>
 
-      {/* Accessible Toast Stack */}
+      {/* Toast Notifications */}
       <div className="toast-viewport" aria-live="polite" aria-atomic="true">
         {toasts.map((t) => (
           <div key={t.id} className={`toast toast-${t.type}`}>

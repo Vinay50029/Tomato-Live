@@ -18,22 +18,34 @@ export async function apiFetch(path, options = {}) {
   return data;
 }
 
-export function stepToward(fromLat, fromLng, toLat, toLng, fraction = 0.28) {
-  const dLat = toLat - fromLat;
-  const dLng = toLng - fromLng;
-  if (Math.hypot(dLat, dLng) < 0.0003) {
-    return { lat: toLat, lng: toLng, arrived: true };
-  }
-  return {
-    lat: Number((fromLat + dLat * fraction).toFixed(6)),
-    lng: Number((fromLng + dLng * fraction).toFixed(6)),
-    arrived: false,
-  };
+const EARTH_RADIUS_KM = 6371;
+
+export function haversineKm(lat1, lng1, lat2, lng2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return EARTH_RADIUS_KM * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-export function formatTimeAgo(ts) {
-  if (!ts) return 'never';
-  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (sec < 60) return `${sec}s ago`;
-  return `${Math.floor(sec / 60)}m ago`;
+/**
+ * Constant-speed linear step along the path from (fromLat, fromLng) toward (toLat, toLng).
+ * Arrives cleanly at the exact target coordinate once within stepKm.
+ */
+export function stepLinearKm(fromLat, fromLng, toLat, toLng, stepKm = 0.22) {
+  const distKm = haversineKm(fromLat, fromLng, toLat, toLng);
+  if (distKm <= stepKm || distKm < 0.02) {
+    return { lat: Number(toLat.toFixed(6)), lng: Number(toLng.toFixed(6)), arrived: true, remainingKm: 0 };
+  }
+  const ratio = stepKm / distKm;
+  const nextLat = fromLat + (toLat - fromLat) * ratio;
+  const nextLng = fromLng + (toLng - fromLng) * ratio;
+  return {
+    lat: Number(nextLat.toFixed(6)),
+    lng: Number(nextLng.toFixed(6)),
+    arrived: false,
+    remainingKm: Number((distKm - stepKm).toFixed(2)),
+  };
 }
