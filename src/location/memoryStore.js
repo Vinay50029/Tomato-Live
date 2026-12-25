@@ -24,8 +24,9 @@ export class MemoryLocationStore {
   }
 
   async updateLocation(loc) {
+    const pool = loc.riderId.startsWith('demo_rid_') ? 'demo' : 'default';
     const [cx, cy] = this.getCellCoords(loc.lat, loc.lng);
-    const newKey = this.cellKey(cx, cy);
+    const newKey = `${pool}:${this.cellKey(cx, cy)}`;
     const prevKey = this.riderCell.get(loc.riderId);
 
     if (prevKey && prevKey !== newKey) {
@@ -70,7 +71,7 @@ export class MemoryLocationStore {
     this.riders.delete(riderId);
   }
 
-  async findNearestRiders(lat, lng, radiusKm, limit = 25) {
+  async findNearestRiders(lat, lng, radiusKm, limit = 25, pool = 'default') {
     const now = Date.now();
     const [centerX, centerY] = this.getCellCoords(lat, lng);
     const degPerKmLat = 1 / 111;
@@ -85,7 +86,7 @@ export class MemoryLocationStore {
 
     for (let cx = centerX - deltaX; cx <= centerX + deltaX; cx++) {
       for (let cy = centerY - deltaY; cy <= centerY + deltaY; cy++) {
-        const set = this.grid.get(this.cellKey(cx, cy));
+        const set = this.grid.get(`${pool}:${this.cellKey(cx, cy)}`);
         if (!set) continue;
         for (const riderId of set) {
           const loc = this.riders.get(riderId);

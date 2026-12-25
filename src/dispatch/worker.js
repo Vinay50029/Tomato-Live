@@ -76,17 +76,30 @@ export class DispatchWorker {
     if (this.offlineTimer) clearInterval(this.offlineTimer);
   }
 
-  computeCurrentSurgeMultiplier() {
+  computeCurrentSurgeMultiplier(pool = null) {
     const db = this.appDb.db;
+    const orderFilter =
+      pool === 'demo'
+        ? `AND restaurant_id LIKE 'demo_rest_%'`
+        : pool === 'default'
+          ? `AND restaurant_id NOT LIKE 'demo_rest_%'`
+          : '';
+    const riderFilter =
+      pool === 'demo'
+        ? `AND id LIKE 'demo_rid_%'`
+        : pool === 'default'
+          ? `AND id NOT LIKE 'demo_rid_%'`
+          : '';
+
     const readyUnassigned = db
       .prepare(
-        `SELECT COUNT(*) as cnt FROM orders WHERE status = 'READY' AND assigned_rider_id IS NULL`
+        `SELECT COUNT(*) as cnt FROM orders WHERE status = 'READY' AND assigned_rider_id IS NULL ${orderFilter}`
       )
       .get().cnt;
     const freeCapRow = db
       .prepare(
         `SELECT COALESCE(SUM(MAX(0, capacity - active_orders_count)), 0) as free_cap
-         FROM riders WHERE is_online = 1`
+         FROM riders WHERE is_online = 1 ${riderFilter}`
       )
       .get();
     const supply = Math.max(1, freeCapRow.free_cap);
@@ -164,165 +177,163 @@ export class DispatchWorker {
       .all(orderId);
     const triedCounts = new Map(triedRows.map((r) => [r.rider_id, Number(r.cnt)]));
 
-    const surge = this.computeCurrentSurgeMultiplier();
-    const uniqueRadii = [...new Set([...this.config.dispatchSearchRadiiKm, 50])];
+    const pool = order.restaurant_id.startsWith('demo_rest_') ? 'demo' : 'default';
+    const surge = this.computeCurrentSurgeMultiplier(pool);
+    const maxRadiusKm = Math.max(50, ...this.config.dispatchSearchRadiiKm);
 
-    for (const radiusKm of uniqueRadii) {
-      const candidates = await this.locationStore.findNearestRiders(
-        order.pickup_lat,
-        order.pickup_lng,
-        radiusKm,
-        60
+    const candidates = await this.locationStore.findNearestRiders(
+      order.pickup_lat,
+      order.pickup_lng,
+      maxRadiusKm,
+      100,
+      pool
+    );
+    if (candidates.length === 0) {
+      return 'RETRY';
+    }
+
+    const selected = this.appDb.transaction((tx) => {
+      const freshOrder = tx
+        .prepare(`SELECT status, assigned_rider_id FROM orders WHERE id = ?`)
+        .get(orderId);
+      if (!freshOrder || freshOrder.status !== 'READY' || freshOrder.assigned_rider_id !== null) {
+        return { skip: true };
+      }
+
+      const existingPending = tx
+        .prepare(
+          `SELECT id FROM dispatch_offers WHERE order_id = ? AND status = 'PENDING' AND expires_at > ? LIMIT 1`
+        )
+        .get(orderId, now);
+      if (existingPending) {
+        return { skip: true };
+      }
+
+      const riderStmt = tx.prepare(
+        `SELECT id, capacity, active_orders_count, is_online, last_seen_at FROM riders WHERE id = ?`
       );
-      if (candidates.length === 0) continue;
+      const pendingCountStmt = tx.prepare(
+        `SELECT COUNT(*) as cnt FROM dispatch_offers WHERE rider_id = ? AND status = 'PENDING' AND expires_at > ?`
+      );
+      const activeOrdersStmt = tx.prepare(
+        `SELECT id, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng
+         FROM orders
+         WHERE assigned_rider_id = ? AND status IN ('READY', 'PICKED_UP')`
+      );
 
-      const selected = this.appDb.transaction((tx) => {
-        const freshOrder = tx
-          .prepare(`SELECT status, assigned_rider_id FROM orders WHERE id = ?`)
-          .get(orderId);
-        if (!freshOrder || freshOrder.status !== 'READY' || freshOrder.assigned_rider_id !== null) {
-          return { skip: true };
+      const scored = [];
+
+      for (const c of candidates) {
+        const priorAttempts = triedCounts.get(c.riderId) ?? 0;
+
+        const rider = riderStmt.get(c.riderId);
+        if (!rider) continue;
+        if (rider.is_online !== 1) continue;
+        if (!rider.last_seen_at || now - rider.last_seen_at > this.config.riderOfflineTtlMs) {
+          continue;
         }
+        if (rider.active_orders_count >= rider.capacity) continue;
 
-        const existingPending = tx
-          .prepare(
-            `SELECT id FROM dispatch_offers WHERE order_id = ? AND status = 'PENDING' AND expires_at > ? LIMIT 1`
-          )
-          .get(orderId, now);
-        if (existingPending) {
-          return { skip: true };
-        }
+        const pendingOffers = pendingCountStmt.get(c.riderId, now).cnt;
+        if (rider.active_orders_count + pendingOffers >= rider.capacity) continue;
 
-        const riderStmt = tx.prepare(
-          `SELECT id, capacity, active_orders_count, is_online, last_seen_at FROM riders WHERE id = ?`
-        );
-        const pendingCountStmt = tx.prepare(
-          `SELECT COUNT(*) as cnt FROM dispatch_offers WHERE rider_id = ? AND status = 'PENDING' AND expires_at > ?`
-        );
-        const activeOrdersStmt = tx.prepare(
-          `SELECT id, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng
-           FROM orders
-           WHERE assigned_rider_id = ? AND status IN ('READY', 'PICKED_UP')`
-        );
+        let score = c.distanceKm;
+        let strategy = surge > 1.0 ? 'SURGE_NEAREST' : 'NEAREST';
+        let batchGroupId = null;
 
-        const scored = [];
-        const isWidestRadius = radiusKm === uniqueRadii[uniqueRadii.length - 1];
-
-        for (const c of candidates) {
-          const priorAttempts = triedCounts.get(c.riderId) ?? 0;
-          // At narrower radii, only consider untried riders (attempts === 0) so we inspect wider radii before repeating riders
-          if (!isWidestRadius && priorAttempts > 0) continue;
-
-          const rider = riderStmt.get(c.riderId);
-          if (!rider) continue;
-          if (rider.is_online !== 1) continue;
-          if (!rider.last_seen_at || now - rider.last_seen_at > this.config.riderOfflineTtlMs) {
-            continue;
-          }
-          if (rider.active_orders_count >= rider.capacity) continue;
-
-          const pendingOffers = pendingCountStmt.get(c.riderId, now).cnt;
-          if (rider.active_orders_count + pendingOffers >= rider.capacity) continue;
-
-          let score = c.distanceKm;
-          let strategy = surge > 1.0 ? 'SURGE_NEAREST' : 'NEAREST';
-          let batchGroupId = null;
-
-          // Bonus: Route batching when rider has capacity >= 2 and 1 compatible active order
-          if (rider.active_orders_count === 1 && rider.capacity >= 2) {
-            const activeLegs = activeOrdersStmt.all(c.riderId);
-            if (activeLegs.length === 1) {
-              const leg = activeLegs[0];
-              const pickupSeparationKm = haversineKm(
-                leg.pickup_lat,
-                leg.pickup_lng,
-                order.pickup_lat,
-                order.pickup_lng
-              );
-              const dropoffDetourKm = haversineKm(
-                leg.dropoff_lat,
-                leg.dropoff_lng,
-                order.dropoff_lat,
-                order.dropoff_lng
-              );
-              if (pickupSeparationKm <= 1.2 && dropoffDetourKm <= 2.5) {
-                score = Math.max(0, score - 0.8);
-                strategy = 'ROUTE_BATCH';
-                batchGroupId = `batch_${leg.id.slice(0, 8)}`;
-              } else {
-                score += 1.5;
-              }
+        // Bonus: Route batching when rider has capacity >= 2 and 1 compatible active order
+        if (rider.active_orders_count === 1 && rider.capacity >= 2) {
+          const activeLegs = activeOrdersStmt.all(c.riderId);
+          if (activeLegs.length === 1) {
+            const leg = activeLegs[0];
+            const pickupSeparationKm = haversineKm(
+              leg.pickup_lat,
+              leg.pickup_lng,
+              order.pickup_lat,
+              order.pickup_lng
+            );
+            const dropoffDetourKm = haversineKm(
+              leg.dropoff_lat,
+              leg.dropoff_lng,
+              order.dropoff_lat,
+              order.dropoff_lng
+            );
+            if (pickupSeparationKm <= 1.2 && dropoffDetourKm <= 2.5) {
+              score = Math.max(0, score - 0.8);
+              strategy = 'ROUTE_BATCH';
+              batchGroupId = `batch_${leg.id.slice(0, 8)}`;
+            } else {
+              score += 1.5;
             }
           }
-
-          scored.push({
-            riderId: c.riderId,
-            distanceKm: c.distanceKm,
-            priorAttempts,
-            score,
-            strategy,
-            batchGroupId,
-          });
         }
 
-        if (scored.length === 0) {
-          return { skip: false, candidate: null };
-        }
-
-        // Fair round-robin by prior attempt count first, then nearest distance/score!
-        // Ensures Round 1 visits all riders nearest->farthest, then Round 2 visits all riders nearest->farthest without looping on one rider.
-        scored.sort((a, b) => a.priorAttempts - b.priorAttempts || a.score - b.score);
-        const best = scored[0];
-
-        const attemptNum =
-          tx.prepare(`SELECT COUNT(*) as cnt FROM dispatch_offers WHERE order_id = ?`).get(orderId)
-            .cnt + 1;
-
-        const offerId = `off_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-        const expiresAt = now + this.config.offerTimeoutMs;
-
-        tx.prepare(
-          `INSERT INTO dispatch_offers (id, order_id, rider_id, status, attempt_number, distance_km, strategy, created_at, expires_at)
-           VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`
-        ).run(
-          offerId,
-          orderId,
-          best.riderId,
-          attemptNum,
-          Number(best.distanceKm.toFixed(3)),
-          best.strategy,
-          now,
-          expiresAt
-        );
-
-        tx.prepare(
-          `UPDATE orders SET surge_multiplier = ?, dispatch_strategy = ?, batch_group_id = COALESCE(batch_group_id, ?), updated_at = ? WHERE id = ?`
-        ).run(surge, best.strategy, best.batchGroupId, now, orderId);
-
-        tx.prepare(
-          `INSERT INTO order_events (order_id, event_type, actor_id, actor_role, metadata_json, created_at)
-           VALUES (?, 'dispatch.offer_created', ?, 'rider', ?, ?)`
-        ).run(
-          orderId,
-          best.riderId,
-          JSON.stringify({
-            offer_id: offerId,
-            attempt: attemptNum,
-            distance_km: Number(best.distanceKm.toFixed(3)),
-            strategy: best.strategy,
-            expires_at: expiresAt,
-          }),
-          now
-        );
-
-        return { skip: false, candidate: best, offerId };
-      });
-
-      if (selected.skip) return 'SKIPPED';
-      if (selected.candidate) {
-        this.metrics.offers_created += 1;
-        return 'OFFERED';
+        scored.push({
+          riderId: c.riderId,
+          distanceKm: c.distanceKm,
+          priorAttempts,
+          score,
+          strategy,
+          batchGroupId,
+        });
       }
+
+      if (scored.length === 0) {
+        return { skip: false, candidate: null };
+      }
+
+      // Fair round-robin by prior attempt count first, then nearest distance/score!
+      scored.sort((a, b) => a.priorAttempts - b.priorAttempts || a.score - b.score);
+      const best = scored[0];
+
+      const attemptNum =
+        tx.prepare(`SELECT COUNT(*) as cnt FROM dispatch_offers WHERE order_id = ?`).get(orderId)
+          .cnt + 1;
+
+      const offerId = `off_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      const expiresAt = now + this.config.offerTimeoutMs;
+
+      tx.prepare(
+        `INSERT INTO dispatch_offers (id, order_id, rider_id, status, attempt_number, distance_km, strategy, created_at, expires_at)
+         VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`
+      ).run(
+        offerId,
+        orderId,
+        best.riderId,
+        attemptNum,
+        Number(best.distanceKm.toFixed(3)),
+        best.strategy,
+        now,
+        expiresAt
+      );
+
+      tx.prepare(
+        `UPDATE orders SET surge_multiplier = ?, dispatch_strategy = ?, batch_group_id = COALESCE(batch_group_id, ?), updated_at = ? WHERE id = ?`
+      ).run(surge, best.strategy, best.batchGroupId, now, orderId);
+
+      tx.prepare(
+        `INSERT INTO order_events (order_id, event_type, actor_id, actor_role, metadata_json, created_at)
+         VALUES (?, 'dispatch.offer_created', ?, 'rider', ?, ?)`
+      ).run(
+        orderId,
+        best.riderId,
+        JSON.stringify({
+          offer_id: offerId,
+          attempt: attemptNum,
+          distance_km: Number(best.distanceKm.toFixed(3)),
+          strategy: best.strategy,
+          expires_at: expiresAt,
+        }),
+        now
+      );
+
+      return { skip: false, candidate: best, offerId };
+    });
+
+    if (selected.skip) return 'SKIPPED';
+    if (selected.candidate) {
+      this.metrics.offers_created += 1;
+      return 'OFFERED';
     }
 
     return 'RETRY';

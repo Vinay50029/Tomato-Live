@@ -19,7 +19,10 @@ export class RateLimiter {
   }
 
   getLimitForPath(url) {
-    if (url.startsWith('/api/riders/') && url.endsWith('/location')) {
+    if (
+      (url.startsWith('/api/riders/') && url.endsWith('/location')) ||
+      url === '/api/eval/shared-fleet/state'
+    ) {
       return this.maxRequests * 5;
     }
     if (url.startsWith('/api/support/')) {

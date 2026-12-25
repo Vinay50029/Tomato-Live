@@ -136,43 +136,29 @@ export default function App() {
   }, []);
 
   const pollAllOffers = useCallback(async () => {
-    const currentActors = actorsRef.current;
-    if (!currentActors) return;
-    const next = {};
-    await Promise.all(
-      currentActors.riders.map(async (r) => {
-        try {
-          const data = await apiFetch(`/api/riders/${r.id}/offers`, {
-            headers: { Authorization: `Bearer ${r.token}` },
-          });
-          if (data.offers?.length) next[r.id] = data.offers;
-        } catch {
-          // ignore
-        }
-      })
-    );
-    setOffersByRider(next);
-
-    // Refresh selected READY order's dispatch_history so the cascade log stays live
-    const curSel = ordersRef.current.find((o) => o.id === selectedOrderId);
-    if (curSel && curSel.status === 'READY' && !curSel.assigned_rider_id) {
-      const cust =
-        currentActors.customers.find((c) => c.id === curSel.customer_id) ||
-        currentActors.customers[0];
-      if (cust) {
-        apiFetch(`/api/orders/${curSel.id}`, {
-          headers: { Authorization: `Bearer ${cust.token}` },
-        })
-          .then((fresh) => upsertOrder(fresh))
-          .catch(() => {});
-      }
+    if (!actorsRef.current) return;
+    try {
+      const snap = await apiFetch('/api/eval/shared-fleet/state');
+      setActors((prev) =>
+        prev
+          ? {
+              ...prev,
+              riders: snap.riders,
+              restaurants: snap.restaurants,
+              customers: snap.customers,
+            }
+          : prev
+      );
+      setOrders(snap.orders || []);
+      setOffersByRider(snap.offers_by_rider || {});
+    } catch {
+      // ignore transient poll errors
     }
-  }, [selectedOrderId, upsertOrder]);
+  }, []);
 
   useEffect(() => {
     if (!hasActors) return;
-    pollAllOffers();
-    const t = setInterval(pollAllOffers, 800);
+    const t = setInterval(pollAllOffers, 650);
     return () => clearInterval(t);
   }, [hasActors, pollAllOffers]);
 
@@ -238,31 +224,44 @@ export default function App() {
 
   useEffect(() => () => stopManualDrive(), [stopManualDrive]);
 
-  const initFleet = async () => {
-    stopManualDrive();
-    setAutoPilot(false);
-    try {
-      const created = await apiFetch('/api/eval/actors', {
-        method: 'POST',
-        body: JSON.stringify({
-          riders: 8,
-          restaurants: 3,
-          customers: 3,
-          near: CITY_CENTER,
-          rider_capacity: 2,
-        }),
-      });
-      setActors(created);
-      setRestId(created.restaurants[0]?.id || '');
-      setOrders([]);
-      setSelectedOrderId(null);
-      setSseEventsByOrder({});
-      pushToast('success', 'Fleet initialized: 8 riders (cap=2), 3 restaurants, 3 customers');
-      refreshHealth();
-    } catch (err) {
-      pushToast('error', err.message);
-    }
-  };
+  const joinSharedFleet = useCallback(
+    async (reset = false) => {
+      stopManualDrive();
+      setAutoPilot(false);
+      try {
+        const snap = await apiFetch('/api/eval/shared-fleet', {
+          method: 'POST',
+          body: JSON.stringify({ reset }),
+        });
+        setActors({
+          riders: snap.riders,
+          restaurants: snap.restaurants,
+          customers: snap.customers,
+        });
+        setRestId((prev) => prev || snap.restaurants[0]?.id || '');
+        setOrders(snap.orders || []);
+        setOffersByRider(snap.offers_by_rider || {});
+        if (reset) {
+          setSelectedOrderId(null);
+          setSseEventsByOrder({});
+          pushToast('success', 'Shared live city fleet reset (8 riders, 3 restaurants)');
+        } else if (snap.orders?.length > 0) {
+          setSelectedOrderId((prev) => prev || snap.orders[0].id);
+        }
+        refreshHealth();
+      } catch (err) {
+        pushToast('error', err.message);
+      }
+    },
+    [pushToast, refreshHealth, stopManualDrive]
+  );
+
+  // Auto-connect to the shared city fleet on load so every browser tab sees the same live city
+  useEffect(() => {
+    joinSharedFleet(false);
+  }, [joinSharedFleet]);
+
+  const initFleet = () => joinSharedFleet(true);
 
   const createOrder = async (e) => {
     e?.preventDefault();
@@ -346,10 +345,18 @@ export default function App() {
         method: 'POST',
         headers: { Authorization: `Bearer ${rider.token}` },
       });
+      // Instant UI update without blocking on extra GET calls
+      setOffersByRider((prev) => {
+        const next = { ...prev };
+        next[rider.id] = (next[rider.id] || []).filter((o) => o.offer_id !== offerId);
+        if (next[rider.id].length === 0) delete next[rider.id];
+        return next;
+      });
       upsertOrder(res.order);
       pushToast('success', `Rider ${rider.id.slice(-4)} accepted offer for ${res.order_id.slice(-6)}`);
-      await pollAllOffers();
+      void pollAllOffers();
     } catch (err) {
+      void pollAllOffers();
       pushToast('error', err.message);
     }
   };
@@ -401,7 +408,7 @@ export default function App() {
 
   // Auto-Pilot: executes every stage sequentially with realistic 2-leg rider movement
   useEffect(() => {
-    if (!autoPilot || !actors) return;
+    if (!autoPilot || !hasActors) return;
     const timer = setInterval(async () => {
       const currentActors = actorsRef.current;
       const currentOrders = ordersRef.current;
@@ -437,16 +444,18 @@ export default function App() {
         }
       }
 
-      for (const r of currentActors.riders) {
-        const { offers } = await apiFetch(`/api/riders/${r.id}/offers`, {
-          headers: { Authorization: `Bearer ${r.token}` },
-        }).catch(() => ({ offers: [] }));
-        for (const off of offers) {
-          const res = await apiFetch(`/api/riders/${r.id}/offers/${off.offer_id}/accept`, {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${r.token}` },
-          }).catch(() => null);
-          if (res?.order) upsertOrder(res.order);
+      const snap = await apiFetch('/api/eval/shared-fleet/state').catch(() => null);
+      if (snap?.offers_by_rider) {
+        for (const [rid, offs] of Object.entries(snap.offers_by_rider)) {
+          const rObj = currentActors.riders.find((r) => r.id === rid);
+          if (!rObj) continue;
+          for (const off of offs) {
+            const res = await apiFetch(`/api/riders/${rid}/offers/${off.offer_id}/accept`, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${rObj.token}` },
+            }).catch(() => null);
+            if (res?.order) upsertOrder(res.order);
+          }
         }
       }
 
@@ -482,7 +491,7 @@ export default function App() {
       }
     }, 650);
     return () => clearInterval(timer);
-  }, [autoPilot, actors, upsertOrder, updateRiderLocalCoords]);
+  }, [autoPilot, hasActors, upsertOrder, updateRiderLocalCoords]);
 
   // Collect inline offers for the selected order so user/interviewer never has to hunt tabs
   const selectedOrderOffers = [];
@@ -597,7 +606,7 @@ export default function App() {
             </strong>
             <div className="row-wrap">
               <button type="button" className="btn btn-primary btn-sm" onClick={initFleet}>
-                <Zap size={14} /> {actors ? 'Reset Demo Fleet' : 'Step 1: Initialize Live Fleet'}
+                <Zap size={14} /> Reset Shared City Fleet
               </button>
               <button
                 type="button"
@@ -1055,13 +1064,7 @@ export default function App() {
 
         {/* Tab 3: Concurrency Burst Lab */}
         <div role="tabpanel" aria-labelledby="tab-burst" hidden={activeTab !== 'burst'}>
-          <BurstLab
-            onToast={pushToast}
-            onActorsCreated={(newActors) => {
-              setActors(newActors);
-              setRestId(newActors.restaurants[0]?.id || '');
-            }}
-          />
+          <BurstLab onToast={pushToast} />
         </div>
       </main>
 

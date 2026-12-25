@@ -1,12 +1,17 @@
 import { Redis } from 'ioredis';
 import { haversineKm } from './store.js';
 
-const GEO_KEY = 'tomato:riders:geo';
+const GEO_KEY_PREFIX = 'tomato:riders:geo:';
 const LAST_SEEN_KEY = 'tomato:riders:last_seen';
 const LOC_PREFIX = 'tomato:rider:loc:';
 
+function poolForRider(riderId) {
+  return riderId.startsWith('demo_rid_') ? 'demo' : 'default';
+}
+
 /**
- * Redis GEO + 60s TTL location store for distributed horizontal scaling.
+ * Redis GEO + 60s TTL location store with pool separation ('default' vs 'demo')
+ * and single-round-trip MGET hydration for fast nearest-rider dispatch.
  */
 export class RedisLocationStore {
   constructor(redisUrl, ttlMs = 60_000) {
@@ -17,8 +22,9 @@ export class RedisLocationStore {
   }
 
   async updateLocation(loc) {
+    const geoKey = `${GEO_KEY_PREFIX}${poolForRider(loc.riderId)}`;
     const pipeline = this.redis.pipeline();
-    pipeline.geoadd(GEO_KEY, loc.lng, loc.lat, loc.riderId);
+    pipeline.geoadd(geoKey, loc.lng, loc.lat, loc.riderId);
     pipeline.set(`${LOC_PREFIX}${loc.riderId}`, JSON.stringify(loc), 'EX', this.ttlSec);
     pipeline.zadd(LAST_SEEN_KEY, loc.updatedAt, loc.riderId);
     await pipeline.exec();
@@ -40,17 +46,19 @@ export class RedisLocationStore {
   }
 
   async removeRider(riderId) {
+    const geoKey = `${GEO_KEY_PREFIX}${poolForRider(riderId)}`;
     const pipeline = this.redis.pipeline();
-    pipeline.zrem(GEO_KEY, riderId);
+    pipeline.zrem(geoKey, riderId);
     pipeline.zrem(LAST_SEEN_KEY, riderId);
     pipeline.del(`${LOC_PREFIX}${riderId}`);
     await pipeline.exec();
   }
 
-  async findNearestRiders(lat, lng, radiusKm, limit = 25) {
+  async findNearestRiders(lat, lng, radiusKm, limit = 50, pool = 'default') {
+    const geoKey = `${GEO_KEY_PREFIX}${pool}`;
     const raw = await this.redis.call(
       'GEOSEARCH',
-      GEO_KEY,
+      geoKey,
       'FROMLONLAT',
       String(lng),
       String(lat),
@@ -66,18 +74,16 @@ export class RedisLocationStore {
 
     if (!Array.isArray(raw) || raw.length === 0) return [];
 
-    const pipeline = this.redis.pipeline();
-    for (const entry of raw) {
-      pipeline.get(`${LOC_PREFIX}${entry[0]}`);
-    }
-    const locResults = await pipeline.exec();
+    // Single MGET call instead of N pipelined GETs for minimal latency over cloud Redis
+    const locKeys = raw.map((entry) => `${LOC_PREFIX}${entry[0]}`);
+    const locResults = await this.redis.mget(...locKeys);
     const now = Date.now();
     const results = [];
     const expired = [];
 
     for (let i = 0; i < raw.length; i++) {
       const [riderId, distStr, coords] = raw[i];
-      const payload = locResults?.[i]?.[1];
+      const payload = locResults?.[i];
       if (!payload) {
         expired.push(riderId);
         continue;
@@ -107,7 +113,7 @@ export class RedisLocationStore {
     if (expired.length > 0) {
       const cleanup = this.redis.pipeline();
       for (const id of expired) {
-        cleanup.zrem(GEO_KEY, id);
+        cleanup.zrem(geoKey, id);
         cleanup.zrem(LAST_SEEN_KEY, id);
       }
       await cleanup.exec();
@@ -123,7 +129,7 @@ export class RedisLocationStore {
 
     const pipeline = this.redis.pipeline();
     for (const id of expired) {
-      pipeline.zrem(GEO_KEY, id);
+      pipeline.zrem(`${GEO_KEY_PREFIX}${poolForRider(id)}`, id);
       pipeline.zrem(LAST_SEEN_KEY, id);
       pipeline.del(`${LOC_PREFIX}${id}`);
     }

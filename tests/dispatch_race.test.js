@@ -682,4 +682,83 @@ describe('G1 Dispatch Race, Timeout Rollover, Offline Detection & Live SSE Track
       await ctx.close();
     }
   });
+
+  it('isolates shared demo fleet from eval/actors test pool and syncs multi-tab shared state', async () => {
+    const ctx = await buildApp({
+      nodeEnv: 'test',
+      dbPath: ':memory:',
+      paymentWebhookSecret: WEBHOOK_SECRET,
+      rateLimitEnabled: false,
+      enableEvalHooks: true,
+      offerTimeoutMs: 5000,
+    });
+    const server = await ctx.listen(0, '127.0.0.1');
+    const addr = server.address();
+    assert(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // Tab 1 & Tab 2 join shared city fleet -> get exact same riders & restaurants
+      const t1 = await (await fetch(`${baseUrl}/api/eval/shared-fleet`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+      const t2 = await (await fetch(`${baseUrl}/api/eval/shared-fleet`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+      assert.deepEqual(
+        t1.riders.map((r) => r.id),
+        t2.riders.map((r) => r.id)
+      );
+
+      // Automated test calls /api/eval/actors at the exact same location
+      const evalRes = await (
+        await fetch(`${baseUrl}/api/eval/actors`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            riders: 1,
+            restaurants: 1,
+            customers: 1,
+            near: { lat: 12.9725, lng: 77.5965 },
+            rider_capacity: 2,
+          }),
+        })
+      ).json();
+
+      // Eval order MUST go ONLY to eval rider, never stolen by demo_rid_*
+      const evalOrderId = await createPaidReadyOrder(
+        baseUrl,
+        evalRes.customers[0].token,
+        evalRes.restaurants[0].id,
+        evalRes.restaurants[0].token,
+        { lat: 12.98, lng: 77.6 },
+        'pool_iso_1'
+      );
+      await sleep(120);
+
+      const evalOffers = (
+        await (
+          await fetch(`${baseUrl}/api/riders/${evalRes.riders[0].id}/offers`, {
+            headers: { Authorization: `Bearer ${evalRes.riders[0].token}` },
+          })
+        ).json()
+      ).offers;
+      assert.equal(evalOffers.length, 1);
+      assert.equal(evalOffers[0].order_id, evalOrderId);
+
+      // Shared demo order goes ONLY to demo_rid_*, visible in /api/eval/shared-fleet/state across all tabs
+      const demoOrderId = await createPaidReadyOrder(
+        baseUrl,
+        t1.customers[0].token,
+        t1.restaurants[0].id,
+        t1.restaurants[0].token,
+        { lat: 12.978, lng: 77.605 },
+        'pool_demo_1'
+      );
+      await sleep(120);
+
+      const sharedState = await (await fetch(`${baseUrl}/api/eval/shared-fleet/state`)).json();
+      const allDemoOffers = Object.values(sharedState.offers_by_rider).flat();
+      assert.equal(allDemoOffers.length, 1);
+      assert.equal(allDemoOffers[0].order_id, demoOrderId);
+    } finally {
+      await ctx.close();
+    }
+  });
 });
