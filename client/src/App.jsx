@@ -7,7 +7,6 @@ import {
   ExternalLink,
   Flame,
   Layers,
-  MapPin,
   Navigation,
   Play,
   Plus,
@@ -24,13 +23,6 @@ import CustomerTracker from './components/CustomerTracker.jsx';
 import RiderSimulator from './components/RiderSimulator.jsx';
 
 const CITY_CENTER = { lat: 12.9716, lng: 77.5946 };
-
-const DROPOFF_PRESETS = [
-  { label: 'Indiranagar', lat: 12.9784, lng: 77.6085 },
-  { label: 'Koramangala', lat: 12.9585, lng: 77.6095 },
-  { label: 'MG Road', lat: 12.9756, lng: 77.5982 },
-  { label: 'Malleshwaram', lat: 12.9845, lng: 77.5785 },
-];
 
 const TABS = [
   { id: 'live', label: 'Guided Live Demo', icon: Layers },
@@ -96,9 +88,28 @@ export default function App() {
   }, [refreshHealth]);
 
   useEffect(() => {
-    const t = setInterval(() => setNowMs(Date.now()), 500);
+    const t = setInterval(() => setNowMs(Date.now()), 200);
     return () => clearInterval(t);
   }, []);
+
+  // Keep demo fleet riders online with background GPS heartbeats every 20s so they stay available across 30s rollovers and subsequent orders
+  useEffect(() => {
+    if (!actors) return;
+    const heartbeat = setInterval(async () => {
+      const currentActors = actorsRef.current;
+      if (!currentActors) return;
+      await Promise.all(
+        currentActors.riders.map((r) =>
+          apiFetch(`/api/riders/${r.id}/location`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${r.token}` },
+            body: JSON.stringify({ lat: r.lat, lng: r.lng, speed_kmh: 28 }),
+          }).catch(() => {})
+        )
+      );
+    }, 20_000);
+    return () => clearInterval(heartbeat);
+  }, [actors]);
 
   const upsertOrder = useCallback((updated) => {
     setOrders((prev) => {
@@ -149,17 +160,19 @@ export default function App() {
 
   const selectedOrder = orders.find((o) => o.id === selectedOrderId) || null;
 
-  // Subscribe to SSE for currently selected order
+  // Subscribe to SSE for currently selected order using the exact customer token that owns the order
   useEffect(() => {
     if (sseRef.current) {
       sseRef.current.close();
       sseRef.current = null;
     }
-    if (!selectedOrderId || !actors?.customers?.[0]) return;
+    if (!selectedOrderId || !actors?.customers?.length) return;
+    const orderObj = ordersRef.current.find((o) => o.id === selectedOrderId);
+    const ownerCust =
+      actors.customers.find((c) => c.id === orderObj?.customer_id) || actors.customers[0];
 
-    const custToken = actors.customers[0].token;
     const es = new EventSource(
-      `/api/orders/${selectedOrderId}/track?token=${encodeURIComponent(custToken)}`
+      `/api/orders/${selectedOrderId}/track?token=${encodeURIComponent(ownerCust.token)}`
     );
     es.onmessage = (msg) => {
       const evt = JSON.parse(msg.data);
@@ -236,7 +249,7 @@ export default function App() {
   const createOrder = async (e) => {
     e?.preventDefault();
     if (!actors) return;
-    const cust = actors.customers[orders.length % actors.customers.length];
+    const cust = actors.customers[0];
     const rest = actors.restaurants.find((r) => r.id === restId) || actors.restaurants[0];
     try {
       const ord = await apiFetch('/api/orders', {
@@ -292,7 +305,11 @@ export default function App() {
       });
       upsertOrder(updated);
       pushToast('info', `Order ${orderId.slice(-6)} → ${status}`);
-      if (status === 'READY') setTimeout(pollAllOffers, 150);
+      if (status === 'READY') {
+        setTimeout(pollAllOffers, 60);
+        setTimeout(pollAllOffers, 300);
+        setTimeout(pollAllOffers, 700);
+      }
     } catch (err) {
       pushToast('error', err.message);
     }
@@ -453,6 +470,25 @@ export default function App() {
       }
     }
   }
+
+  const pinLocked = Boolean(
+    selectedOrder &&
+      selectedOrder.payment_status === 'SUCCEEDED' &&
+      selectedOrder.status !== 'DELIVERED' &&
+      selectedOrder.status !== 'CANCELLED'
+  );
+
+  // When a 30s offer expires in the UI, immediately re-poll so the next nearest rider's 30s timer appears cleanly
+  const hasExpiredPendingOffer = selectedOrderOffers.some(({ off }) => off.expires_at <= nowMs);
+  useEffect(() => {
+    if (!hasExpiredPendingOffer) return;
+    const t1 = setTimeout(pollAllOffers, 150);
+    const t2 = setTimeout(pollAllOffers, 450);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [hasExpiredPendingOffer, pollAllOffers]);
 
   const assignedRiderObj =
     selectedOrder?.assigned_rider_id && actors
@@ -630,20 +666,24 @@ export default function App() {
                 orders={orders}
                 selectedOrderId={selectedOrderId}
                 pinnedDropoff={pinnedDropoff}
+                pinLocked={pinLocked}
                 onPinDropoff={(pt) => {
                   setPinnedDropoff(pt);
-                  pushToast('info', `Customer dropoff pinned at (${pt.lat.toFixed(4)}, ${pt.lng.toFixed(4)})`);
+                  pushToast('info', `Delivery pin updated (${pt.lat.toFixed(4)}, ${pt.lng.toFixed(4)})`);
+                }}
+                onPinBlocked={() => {
+                  pushToast('error', 'Delivery location is locked after payment');
                 }}
                 onSelectOrder={setSelectedOrderId}
               />
 
               {/* Right: Guided Order Creation + Single-Screen Dispatch & Ride Control */}
               <div className="stack-md">
-                {/* Place Order Card with Fixed User-Pinned Dropoff */}
+                {/* Place Order Card */}
                 <div className={`card ${currentStep === 2 ? 'card-highlight' : ''}`}>
                   <div className="card-head">
                     <h2 className="card-title">
-                      <UtensilsCrossed size={16} color="#f59e0b" /> Place Order (Fixed Customer Pin)
+                      <UtensilsCrossed size={16} color="#f59e0b" /> Place Order
                     </h2>
                     <span className="badge badge-sky">Step 2</span>
                   </div>
@@ -691,48 +731,8 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="field">
-                      <label>Customer Delivery Dropoff (click map or pick preset)</label>
-                      <div className="row-wrap">
-                        <input
-                          className="input mono tabular"
-                          style={{ flex: '1 1 110px' }}
-                          type="number"
-                          step="0.0001"
-                          value={pinnedDropoff.lat}
-                          aria-label="Dropoff latitude"
-                          onChange={(e) =>
-                            setPinnedDropoff((p) => ({ ...p, lat: Number(e.target.value) }))
-                          }
-                        />
-                        <input
-                          className="input mono tabular"
-                          style={{ flex: '1 1 110px' }}
-                          type="number"
-                          step="0.0001"
-                          value={pinnedDropoff.lng}
-                          aria-label="Dropoff longitude"
-                          onChange={(e) =>
-                            setPinnedDropoff((p) => ({ ...p, lng: Number(e.target.value) }))
-                          }
-                        />
-                      </div>
-                      <div className="row-wrap" style={{ marginBlockStart: '0.25rem' }}>
-                        {DROPOFF_PRESETS.map((preset) => (
-                          <button
-                            key={preset.label}
-                            type="button"
-                            className="btn btn-ghost btn-sm"
-                            onClick={() => setPinnedDropoff({ lat: preset.lat, lng: preset.lng })}
-                          >
-                            <MapPin size={11} /> {preset.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
                     <button type="submit" className="btn btn-primary" disabled={!actors}>
-                      <Plus size={15} /> Place Order at Pinned Location
+                      <Plus size={15} /> Place Order
                     </button>
                   </form>
                 </div>
@@ -833,7 +833,7 @@ export default function App() {
                                 <div key={off.offer_id} className="stack-sm">
                                   <div className="card-head">
                                     <span style={{ fontSize: '0.82rem' }}>
-                                      Rider <strong>{rider.id}</strong> ({off.distance_km ?? 0} km from restaurant)
+                                      Attempt #{off.attempt_number || 1} · Rider <strong>{rider.id}</strong> ({off.distance_km ?? 0} km away)
                                     </span>
                                     <span className="badge badge-amber tabular">
                                       {Math.ceil(remainingMs / 1000)}s left
@@ -960,7 +960,10 @@ export default function App() {
             {/* Live Customer Tracker, SSE Stream & Grounded AI Support right on the main page */}
             <CustomerTracker
               order={selectedOrder}
-              customerToken={actors?.customers?.[0]?.token}
+              customerToken={
+                actors?.customers?.find((c) => c.id === selectedOrder?.customer_id)?.token ||
+                actors?.customers?.[0]?.token
+              }
               sseEvents={selectedOrderId ? sseEventsByOrder[selectedOrderId] || [] : []}
               onToast={pushToast}
             />

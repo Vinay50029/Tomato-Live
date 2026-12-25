@@ -523,4 +523,140 @@ describe('G1 Dispatch Race, Timeout Rollover, Offline Detection & Live SSE Track
       await ctx.close();
     }
   });
+
+  it('cascades offer timeouts across all riders (multi-radius) and starts fresh offer on next order after delivery', async () => {
+    const ctx = await buildApp({
+      nodeEnv: 'test',
+      dbPath: ':memory:',
+      paymentWebhookSecret: WEBHOOK_SECRET,
+      rateLimitEnabled: false,
+      enableEvalHooks: true,
+      offerTimeoutMs: 350,
+      dispatchPollIntervalMs: 80,
+    });
+    const server = await ctx.listen(0, '127.0.0.1');
+    const addr = server.address();
+    assert(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const evalRes = await fetch(`${baseUrl}/api/eval/actors`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          riders: 3,
+          restaurants: 1,
+          customers: 1,
+          near: { lat: 12.9716, lng: 77.5946 },
+          rider_capacity: 2,
+        }),
+      });
+      const actors = await evalRes.json();
+      const rest = actors.restaurants[0];
+      const [r1, r2, r3] = actors.riders;
+
+      // r1 at 0 km, r2 at ~1.1 km, r3 at ~4.4 km (outside initial 3 km radius!)
+      await fetch(`${baseUrl}/api/riders/${r1.id}/location`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${r1.token}` },
+        body: JSON.stringify({ lat: rest.lat, lng: rest.lng }),
+      });
+      await fetch(`${baseUrl}/api/riders/${r2.id}/location`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${r2.token}` },
+        body: JSON.stringify({ lat: rest.lat + 0.01, lng: rest.lng }),
+      });
+      await fetch(`${baseUrl}/api/riders/${r3.id}/location`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${r3.token}` },
+        body: JSON.stringify({ lat: rest.lat + 0.04, lng: rest.lng }),
+      });
+
+      const order1 = await createPaidReadyOrder(
+        baseUrl,
+        actors.customers[0].token,
+        rest.id,
+        rest.token,
+        { lat: rest.lat + 0.02, lng: rest.lng + 0.02 },
+        'cascade_1'
+      );
+
+      // Round 1: r1 receives offer (attempt 1)
+      await sleep(120);
+      const o1r1 = (
+        await (
+          await fetch(`${baseUrl}/api/riders/${r1.id}/offers`, {
+            headers: { Authorization: `Bearer ${r1.token}` },
+          })
+        ).json()
+      ).offers;
+      assert.equal(o1r1.length, 1);
+      assert.equal(o1r1[0].attempt_number, 1);
+
+      // Wait for r1 timeout -> Round 2: r2 receives offer (attempt 2)
+      await sleep(420);
+      const o1r2 = (
+        await (
+          await fetch(`${baseUrl}/api/riders/${r2.id}/offers`, {
+            headers: { Authorization: `Bearer ${r2.token}` },
+          })
+        ).json()
+      ).offers;
+      assert.equal(o1r2.length, 1);
+      assert.equal(o1r2[0].attempt_number, 2);
+
+      // Wait for r2 timeout -> Round 3: r3 (beyond 3km radius) receives offer (attempt 3)
+      await sleep(420);
+      const o1r3 = (
+        await (
+          await fetch(`${baseUrl}/api/riders/${r3.id}/offers`, {
+            headers: { Authorization: `Bearer ${r3.token}` },
+          })
+        ).json()
+      ).offers;
+      assert.equal(o1r3.length, 1);
+      assert.equal(o1r3[0].attempt_number, 3);
+
+      // r3 accepts, picks up, and delivers order 1
+      const accRes = await fetch(
+        `${baseUrl}/api/riders/${r3.id}/offers/${o1r3[0].offer_id}/accept`,
+        { method: 'POST', headers: { Authorization: `Bearer ${r3.token}` } }
+      );
+      assert.equal(accRes.status, 200);
+      await fetch(`${baseUrl}/api/orders/${order1}/status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${r3.token}` },
+        body: JSON.stringify({ status: 'PICKED_UP' }),
+      });
+      await fetch(`${baseUrl}/api/orders/${order1}/status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${r3.token}` },
+        body: JSON.stringify({ status: 'DELIVERED' }),
+      });
+
+      // Now place Order 2 -> fresh offer with attempt 1 must start immediately for nearest rider (r1)!
+      const order2 = await createPaidReadyOrder(
+        baseUrl,
+        actors.customers[0].token,
+        rest.id,
+        rest.token,
+        { lat: rest.lat + 0.02, lng: rest.lng + 0.02 },
+        'cascade_2'
+      );
+      await sleep(120);
+      const o2r1 = (
+        await (
+          await fetch(`${baseUrl}/api/riders/${r1.id}/offers`, {
+            headers: { Authorization: `Bearer ${r1.token}` },
+          })
+        ).json()
+      ).offers;
+      assert.equal(o2r1.length, 1);
+      assert.equal(o2r1[0].order_id, order2);
+      assert.equal(o2r1[0].attempt_number, 1);
+      assert.ok(o2r1[0].expires_at > Date.now());
+    } finally {
+      await ctx.close();
+    }
+  });
 });

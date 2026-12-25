@@ -12,7 +12,9 @@ export default function CityRadarMap({
   orders = [],
   selectedOrderId,
   pinnedDropoff,
+  pinLocked = false,
   onPinDropoff,
+  onPinBlocked,
   onSelectOrder,
 }) {
   const [zoom, setZoom] = useState(1);
@@ -87,10 +89,12 @@ export default function CityRadarMap({
       <div className="card-head">
         <div>
           <h2 className="card-title">
-            <Crosshair size={17} color="#38bdf8" /> Interactive City Radar (Click Map to Pin Delivery)
+            <Crosshair size={17} color="#38bdf8" /> Interactive City Radar
           </h2>
           <div className="muted" style={{ fontSize: '0.78rem' }}>
-            Click anywhere on the map to fix your customer delivery dropoff location before placing an order.
+            {pinLocked
+              ? 'Delivery location is locked after payment until order completion.'
+              : 'Click anywhere on the map to plot your delivery location before payment.'}
           </div>
         </div>
         <div className="row-wrap">
@@ -118,12 +122,17 @@ export default function CityRadarMap({
         <svg
           ref={svgRef}
           className="radar-svg"
+          style={{ cursor: pinLocked ? 'not-allowed' : 'crosshair' }}
           viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
           role="img"
           aria-label="Interactive Bengaluru map. Click to set customer dropoff pin."
-          onMouseMove={(e) => setCursorCoords(getSvgPoint(e.clientX, e.clientY))}
+          onMouseMove={(e) => setCursorCoords(pinLocked ? null : getSvgPoint(e.clientX, e.clientY))}
           onMouseLeave={() => setCursorCoords(null)}
           onClick={(e) => {
+            if (pinLocked) {
+              onPinBlocked?.();
+              return;
+            }
             const pt = getSvgPoint(e.clientX, e.clientY);
             if (pt && onPinDropoff) onPinDropoff(pt);
           }}
@@ -310,11 +319,13 @@ export default function CityRadarMap({
         </svg>
 
         <div className="radar-overlay-top mono tabular">
-          {cursorCoords
-            ? `Cursor: ${cursorCoords.lat.toFixed(4)}, ${cursorCoords.lng.toFixed(4)} (click to pin)`
-            : pinnedDropoff
-              ? `Pinned Dropoff: ${pinnedDropoff.lat.toFixed(4)}, ${pinnedDropoff.lng.toFixed(4)}`
-              : 'Click map to pin customer location'}
+          {pinLocked
+            ? `🔒 Location locked after payment (${pinnedDropoff?.lat.toFixed(4)}, ${pinnedDropoff?.lng.toFixed(4)})`
+            : cursorCoords
+              ? `Cursor: ${cursorCoords.lat.toFixed(4)}, ${cursorCoords.lng.toFixed(4)} (click to pin)`
+              : pinnedDropoff
+                ? `Pinned Dropoff: ${pinnedDropoff.lat.toFixed(4)}, ${pinnedDropoff.lng.toFixed(4)}`
+                : 'Click map to pin customer location'}
         </div>
 
         {hovered && (

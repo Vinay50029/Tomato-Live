@@ -125,7 +125,7 @@ export function createRiderRouter({
       const now = Date.now();
       const rows = appDb.db
         .prepare(
-          `SELECT id, order_id, distance_km, strategy, expires_at, created_at
+          `SELECT id, order_id, attempt_number, distance_km, strategy, expires_at, created_at
            FROM dispatch_offers
            WHERE rider_id = ? AND status = 'PENDING' AND expires_at >= ?
            ORDER BY created_at ASC`
@@ -136,6 +136,7 @@ export function createRiderRouter({
         offers: rows.map((r) => ({
           offer_id: r.id,
           order_id: r.order_id,
+          attempt_number: r.attempt_number,
           distance_km: r.distance_km,
           strategy: r.strategy,
           expires_at: r.expires_at,

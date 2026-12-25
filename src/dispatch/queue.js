@@ -15,7 +15,8 @@ export class DispatchQueue extends EventEmitter {
 
   enqueue(orderId, opts = {}) {
     const now = Date.now();
-    const availableAt = now + (opts.delayMs ?? 0);
+    const delayMs = opts.delayMs ?? 0;
+    const availableAt = now + delayMs;
     const priority = opts.priority ?? 0;
 
     const existing = this.db
@@ -25,7 +26,7 @@ export class DispatchQueue extends EventEmitter {
       .get(orderId);
 
     if (existing) {
-      if (opts.delayMs === 0) {
+      if (delayMs === 0) {
         this.db
           .prepare(
             `UPDATE dispatch_queue SET available_at = MIN(available_at, ?), priority = MAX(priority, ?), updated_at = ? WHERE id = ?`
