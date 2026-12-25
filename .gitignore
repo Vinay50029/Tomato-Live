@@ -3,7 +3,7 @@ client/node_modules/
 dist/
 data/
 .env
+.env.example
 *.db
 *.db-shm
 *.db-wal
-.env.example
