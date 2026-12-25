@@ -617,20 +617,43 @@ describe('G1 Dispatch Race, Timeout Rollover, Offline Detection & Live SSE Track
       assert.equal(o1r3.length, 1);
       assert.equal(o1r3[0].attempt_number, 3);
 
-      // r3 accepts, picks up, and delivers order 1
+      // Wait for r3 timeout -> Round 2 restarts at nearest rider r1 (attempt 4), then moves to r2 (attempt 5) instead of looping on r1!
+      await sleep(420);
+      const round2r1 = (
+        await (
+          await fetch(`${baseUrl}/api/riders/${r1.id}/offers`, {
+            headers: { Authorization: `Bearer ${r1.token}` },
+          })
+        ).json()
+      ).offers;
+      assert.equal(round2r1.length, 1);
+      assert.equal(round2r1[0].attempt_number, 4);
+
+      await sleep(420);
+      const round2r2 = (
+        await (
+          await fetch(`${baseUrl}/api/riders/${r2.id}/offers`, {
+            headers: { Authorization: `Bearer ${r2.token}` },
+          })
+        ).json()
+      ).offers;
+      assert.equal(round2r2.length, 1);
+      assert.equal(round2r2[0].attempt_number, 5);
+
+      // r2 accepts, picks up, and delivers order 1
       const accRes = await fetch(
-        `${baseUrl}/api/riders/${r3.id}/offers/${o1r3[0].offer_id}/accept`,
-        { method: 'POST', headers: { Authorization: `Bearer ${r3.token}` } }
+        `${baseUrl}/api/riders/${r2.id}/offers/${round2r2[0].offer_id}/accept`,
+        { method: 'POST', headers: { Authorization: `Bearer ${r2.token}` } }
       );
       assert.equal(accRes.status, 200);
       await fetch(`${baseUrl}/api/orders/${order1}/status`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${r3.token}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${r2.token}` },
         body: JSON.stringify({ status: 'PICKED_UP' }),
       });
       await fetch(`${baseUrl}/api/orders/${order1}/status`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${r3.token}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${r2.token}` },
         body: JSON.stringify({ status: 'DELIVERED' }),
       });
 

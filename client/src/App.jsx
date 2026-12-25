@@ -92,10 +92,12 @@ export default function App() {
     return () => clearInterval(t);
   }, []);
 
-  // Keep demo fleet riders online with background GPS heartbeats every 20s so they stay available across 30s rollovers and subsequent orders
+  const hasActors = Boolean(actors);
+
+  // Keep demo fleet riders online with background GPS heartbeats every 15s (keyed on hasActors so rider moves never reset the timer!)
   useEffect(() => {
-    if (!actors) return;
-    const heartbeat = setInterval(async () => {
+    if (!hasActors) return;
+    const sendHeartbeats = async () => {
       const currentActors = actorsRef.current;
       if (!currentActors) return;
       await Promise.all(
@@ -107,9 +109,10 @@ export default function App() {
           }).catch(() => {})
         )
       );
-    }, 20_000);
+    };
+    const heartbeat = setInterval(sendHeartbeats, 15_000);
     return () => clearInterval(heartbeat);
-  }, [actors]);
+  }, [hasActors]);
 
   const upsertOrder = useCallback((updated) => {
     setOrders((prev) => {
@@ -149,14 +152,29 @@ export default function App() {
       })
     );
     setOffersByRider(next);
-  }, []);
+
+    // Refresh selected READY order's dispatch_history so the cascade log stays live
+    const curSel = ordersRef.current.find((o) => o.id === selectedOrderId);
+    if (curSel && curSel.status === 'READY' && !curSel.assigned_rider_id) {
+      const cust =
+        currentActors.customers.find((c) => c.id === curSel.customer_id) ||
+        currentActors.customers[0];
+      if (cust) {
+        apiFetch(`/api/orders/${curSel.id}`, {
+          headers: { Authorization: `Bearer ${cust.token}` },
+        })
+          .then((fresh) => upsertOrder(fresh))
+          .catch(() => {});
+      }
+    }
+  }, [selectedOrderId, upsertOrder]);
 
   useEffect(() => {
-    if (!actors) return;
+    if (!hasActors) return;
     pollAllOffers();
     const t = setInterval(pollAllOffers, 800);
     return () => clearInterval(t);
-  }, [actors, pollAllOffers]);
+  }, [hasActors, pollAllOffers]);
 
   const selectedOrder = orders.find((o) => o.id === selectedOrderId) || null;
 
@@ -827,13 +845,14 @@ export default function App() {
                             <span className="muted">Dispatch worker searching for nearest free rider...</span>
                           ) : (
                             selectedOrderOffers.map(({ rider, off }) => {
+                              const riderNum = actors.riders.findIndex((r) => r.id === rider.id) + 1;
                               const remainingMs = Math.max(0, off.expires_at - nowMs);
                               const pct = Math.min(100, (remainingMs / 30_000) * 100);
                               return (
                                 <div key={off.offer_id} className="stack-sm">
                                   <div className="card-head">
                                     <span style={{ fontSize: '0.82rem' }}>
-                                      Attempt #{off.attempt_number || 1} · Rider <strong>{rider.id}</strong> ({off.distance_km ?? 0} km away)
+                                      Attempt #{off.attempt_number || 1} · <strong>D{riderNum}</strong> ({rider.id.slice(-4)}, {off.distance_km ?? 0} km)
                                     </span>
                                     <span className="badge badge-amber tabular">
                                       {Math.ceil(remainingMs / 1000)}s left
@@ -847,11 +866,27 @@ export default function App() {
                                     className="btn btn-emerald"
                                     onClick={() => acceptOffer(rider, off.offer_id)}
                                   >
-                                    <CheckCircle2 size={15} /> Accept Offer as {rider.id.slice(-4)}
+                                    <CheckCircle2 size={15} /> Accept Offer as D{riderNum}
                                   </button>
                                 </div>
                               );
                             })
+                          )}
+                          {Array.isArray(selectedOrder.dispatch_history) && selectedOrder.dispatch_history.length > 0 && (
+                            <div className="row-wrap" style={{ fontSize: '0.73rem', marginBlockStart: '0.2rem' }}>
+                              <span className="muted">Cascade:</span>
+                              {selectedOrder.dispatch_history.map((h) => {
+                                const rNum = actors.riders.findIndex((r) => r.id === h.rider_id) + 1;
+                                return (
+                                  <span
+                                    key={h.offer_id}
+                                    className={`badge ${h.status === 'PENDING' ? 'badge-amber' : 'badge-tomato'}`}
+                                  >
+                                    #{h.attempt_number} D{rNum > 0 ? rNum : h.rider_id.slice(-3)} ({h.distance_km}km): {h.status}
+                                  </span>
+                                );
+                              })}
+                            </div>
                           )}
                         </div>
                       )}

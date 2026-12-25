@@ -162,7 +162,7 @@ export class DispatchWorker {
          GROUP BY rider_id`
       )
       .all(orderId);
-    const triedRiders = new Set(triedRows.map((r) => r.rider_id));
+    const triedCounts = new Map(triedRows.map((r) => [r.rider_id, Number(r.cnt)]));
 
     const surge = this.computeCurrentSurgeMultiplier();
     const uniqueRadii = [...new Set([...this.config.dispatchSearchRadiiKm, 50])];
@@ -206,75 +206,72 @@ export class DispatchWorker {
         );
 
         const scored = [];
+        const isWidestRadius = radiusKm === uniqueRadii[uniqueRadii.length - 1];
 
-        const evaluateCandidates = (allowTried) => {
-          scored.length = 0;
-          for (const c of candidates) {
-            if (!allowTried && triedRiders.has(c.riderId)) continue;
-            const rider = riderStmt.get(c.riderId);
-            if (!rider) continue;
-            if (rider.is_online !== 1) continue;
-            if (!rider.last_seen_at || now - rider.last_seen_at > this.config.riderOfflineTtlMs) {
-              continue;
-            }
-            if (rider.active_orders_count >= rider.capacity) continue;
+        for (const c of candidates) {
+          const priorAttempts = triedCounts.get(c.riderId) ?? 0;
+          // At narrower radii, only consider untried riders (attempts === 0) so we inspect wider radii before repeating riders
+          if (!isWidestRadius && priorAttempts > 0) continue;
 
-            const pendingOffers = pendingCountStmt.get(c.riderId, now).cnt;
-            if (rider.active_orders_count + pendingOffers >= rider.capacity) continue;
+          const rider = riderStmt.get(c.riderId);
+          if (!rider) continue;
+          if (rider.is_online !== 1) continue;
+          if (!rider.last_seen_at || now - rider.last_seen_at > this.config.riderOfflineTtlMs) {
+            continue;
+          }
+          if (rider.active_orders_count >= rider.capacity) continue;
 
-            let score = c.distanceKm;
-            let strategy = surge > 1.0 ? 'SURGE_NEAREST' : 'NEAREST';
-            let batchGroupId = null;
+          const pendingOffers = pendingCountStmt.get(c.riderId, now).cnt;
+          if (rider.active_orders_count + pendingOffers >= rider.capacity) continue;
 
-            // Bonus: Route batching when rider has capacity >= 2 and 1 compatible active order
-            if (rider.active_orders_count === 1 && rider.capacity >= 2) {
-              const activeLegs = activeOrdersStmt.all(c.riderId);
-              if (activeLegs.length === 1) {
-                const leg = activeLegs[0];
-                const pickupSeparationKm = haversineKm(
-                  leg.pickup_lat,
-                  leg.pickup_lng,
-                  order.pickup_lat,
-                  order.pickup_lng
-                );
-                const dropoffDetourKm = haversineKm(
-                  leg.dropoff_lat,
-                  leg.dropoff_lng,
-                  order.dropoff_lat,
-                  order.dropoff_lng
-                );
-                if (pickupSeparationKm <= 1.2 && dropoffDetourKm <= 2.5) {
-                  score = Math.max(0, score - 0.8);
-                  strategy = 'ROUTE_BATCH';
-                  batchGroupId = `batch_${leg.id.slice(0, 8)}`;
-                } else {
-                  score += 1.5;
-                }
+          let score = c.distanceKm;
+          let strategy = surge > 1.0 ? 'SURGE_NEAREST' : 'NEAREST';
+          let batchGroupId = null;
+
+          // Bonus: Route batching when rider has capacity >= 2 and 1 compatible active order
+          if (rider.active_orders_count === 1 && rider.capacity >= 2) {
+            const activeLegs = activeOrdersStmt.all(c.riderId);
+            if (activeLegs.length === 1) {
+              const leg = activeLegs[0];
+              const pickupSeparationKm = haversineKm(
+                leg.pickup_lat,
+                leg.pickup_lng,
+                order.pickup_lat,
+                order.pickup_lng
+              );
+              const dropoffDetourKm = haversineKm(
+                leg.dropoff_lat,
+                leg.dropoff_lng,
+                order.dropoff_lat,
+                order.dropoff_lng
+              );
+              if (pickupSeparationKm <= 1.2 && dropoffDetourKm <= 2.5) {
+                score = Math.max(0, score - 0.8);
+                strategy = 'ROUTE_BATCH';
+                batchGroupId = `batch_${leg.id.slice(0, 8)}`;
+              } else {
+                score += 1.5;
               }
             }
-
-            scored.push({
-              riderId: c.riderId,
-              distanceKm: c.distanceKm,
-              score,
-              strategy,
-              batchGroupId,
-            });
           }
-        };
 
-        evaluateCandidates(false);
-        // Only fall back to previously tried riders at the widest search radius so closer untried riders at wider radii are tried first!
-        const isWidestRadius = radiusKm === uniqueRadii[uniqueRadii.length - 1];
-        if (scored.length === 0 && triedRiders.size > 0 && isWidestRadius) {
-          evaluateCandidates(true);
+          scored.push({
+            riderId: c.riderId,
+            distanceKm: c.distanceKm,
+            priorAttempts,
+            score,
+            strategy,
+            batchGroupId,
+          });
         }
 
         if (scored.length === 0) {
           return { skip: false, candidate: null };
         }
 
-        scored.sort((a, b) => a.score - b.score);
+        // Fair round-robin by prior attempt count first, then nearest distance/score!
+        // Ensures Round 1 visits all riders nearest->farthest, then Round 2 visits all riders nearest->farthest without looping on one rider.
+        scored.sort((a, b) => a.priorAttempts - b.priorAttempts || a.score - b.score);
         const best = scored[0];
 
         const attemptNum =

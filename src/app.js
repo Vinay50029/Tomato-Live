@@ -1,3 +1,4 @@
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import cors from 'cors';
@@ -129,8 +130,12 @@ export async function buildApp(configOverrides = {}) {
   let httpServer = null;
   const listen = (port = config.port, host = config.host) =>
     new Promise((resolve, reject) => {
-      httpServer = app.listen(port, host, () => resolve(httpServer));
-      httpServer.on('error', reject);
+      httpServer = http.createServer(app);
+      httpServer.once('error', reject);
+      httpServer.listen(port, host, () => {
+        httpServer.off('error', reject);
+        resolve(httpServer);
+      });
     });
 
   const close = async () => {

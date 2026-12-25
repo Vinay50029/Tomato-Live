@@ -210,7 +210,16 @@ export class OrderService {
     this.assertCanViewOrder(row, authUser);
 
     const riderLoc = await this.getAssignedRiderLocation(row.assigned_rider_id);
-    return serializeOrderRow(row, riderLoc);
+    const offerHistory = this.appDb.db
+      .prepare(
+        `SELECT id as offer_id, rider_id, status, attempt_number, distance_km, strategy, created_at, expires_at
+         FROM dispatch_offers WHERE order_id = ? ORDER BY attempt_number ASC`
+      )
+      .all(orderId);
+    return {
+      ...serializeOrderRow(row, riderLoc),
+      dispatch_history: offerHistory,
+    };
   }
 
   assertCanViewOrder(row, authUser) {
