@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Bot, Clock, Radio, Send, Sparkles, Terminal } from 'lucide-react';
 import { apiFetch } from '../api.js';
 
@@ -15,6 +15,44 @@ export default function CustomerTracker({
   const [supportResult, setSupportResult] = useState(null);
   const [showTools, setShowTools] = useState(true);
 
+  const askSupport = useCallback(
+    async (promptText) => {
+      if (!order || !customerToken) return;
+      const q = (promptText || question).trim() || 'Where is my order?';
+      setLoadingAi(true);
+      try {
+        const data = await apiFetch('/api/support/ask', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${customerToken}` },
+          body: JSON.stringify({ order_id: order.id, question: q }),
+        });
+        setSupportResult(data);
+      } catch (err) {
+        onToast('error', err.message);
+      } finally {
+        setLoadingAi(false);
+      }
+    },
+    [order, customerToken, question, onToast]
+  );
+
+  // Clear stale AI response when switching orders; auto-refresh if order status changes while response is open
+  useEffect(() => {
+    setSupportResult(null);
+  }, [order?.id]);
+
+  useEffect(() => {
+    if (
+      !loadingAi &&
+      order?.id &&
+      supportResult &&
+      supportResult.order_id === order.id &&
+      supportResult.status !== order.status
+    ) {
+      void askSupport(question);
+    }
+  }, [loadingAi, order?.id, order?.status, supportResult, question, askSupport]);
+
   if (!order) {
     return (
       <div className="card">
@@ -27,23 +65,6 @@ export default function CustomerTracker({
   }
 
   const currentIdx = STEPS.indexOf(order.status);
-
-  const askSupport = async (promptText) => {
-    const q = (promptText || question).trim() || 'Where is my order?';
-    setLoadingAi(true);
-    try {
-      const data = await apiFetch('/api/support/ask', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${customerToken}` },
-        body: JSON.stringify({ order_id: order.id, question: q }),
-      });
-      setSupportResult(data);
-    } catch (err) {
-      onToast('error', err.message);
-    } finally {
-      setLoadingAi(false);
-    }
-  };
 
   return (
     <div className="grid-2">
@@ -59,7 +80,12 @@ export default function CustomerTracker({
             </div>
           </div>
           <span className="badge badge-sky tabular">
-            <Clock size={13} /> ETA: {order.eta_minutes ?? '--'} min ({order.eta_seconds ?? '--'}s)
+            <Clock size={13} />{' '}
+            {order.status === 'DELIVERED'
+              ? 'Delivered (ETA: 0s)'
+              : order.status === 'CANCELLED'
+                ? 'Cancelled'
+                : `ETA: ${order.eta_minutes ?? '--'} min (${order.eta_seconds ?? '--'}s)`}
           </span>
         </div>
 
@@ -179,6 +205,25 @@ export default function CustomerTracker({
 
         {supportResult && (
           <div className="stack-md" style={{ background: 'rgba(7,11,20,0.75)', padding: '0.9rem', borderRadius: '10px', border: '1px solid var(--border)' }}>
+            <div className="card-head">
+              <span
+                className={`badge ${
+                  supportResult.ai_provider === 'gemini-function-calling'
+                    ? 'badge-violet'
+                    : 'badge-sky'
+                }`}
+              >
+                <Sparkles size={12} />{' '}
+                {supportResult.ai_provider === 'gemini-function-calling'
+                  ? 'Gemini AI + Tool Calls'
+                  : 'Grounded Tool Engine'}
+              </span>
+              {supportResult.gemini_note && (
+                <span className="muted" style={{ fontSize: '0.73rem' }}>
+                  {supportResult.gemini_note}
+                </span>
+              )}
+            </div>
             <div style={{ fontSize: '0.92rem' }}>{supportResult.answer}</div>
             <div className="row-wrap">
               <span className="badge badge-emerald">Grounded Status: {supportResult.status}</span>

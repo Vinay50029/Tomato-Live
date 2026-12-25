@@ -139,16 +139,25 @@ export default function App() {
     if (!actorsRef.current) return;
     try {
       const snap = await apiFetch('/api/eval/shared-fleet/state');
-      setActors((prev) =>
-        prev
-          ? {
-              ...prev,
-              riders: snap.riders,
-              restaurants: snap.restaurants,
-              customers: snap.customers,
-            }
-          : prev
-      );
+      setActors((prev) => {
+        if (!prev) return prev;
+        const freshById = new Map((snap.riders || []).map((r) => [r.id, r]));
+        return {
+          ...prev,
+          riders: prev.riders.map((oldR) => {
+            const fresh = freshById.get(oldR.id);
+            return fresh
+              ? {
+                  ...oldR,
+                  lat: fresh.lat,
+                  lng: fresh.lng,
+                  active_orders_count: fresh.active_orders_count,
+                  is_online: fresh.is_online,
+                }
+              : oldR;
+          }),
+        };
+      });
       setOrders(snap.orders || []);
       setOffersByRider(snap.offers_by_rider || {});
     } catch {
@@ -163,20 +172,22 @@ export default function App() {
   }, [hasActors, pollAllOffers]);
 
   const selectedOrder = orders.find((o) => o.id === selectedOrderId) || null;
+  const selectedOwnerToken =
+    (
+      actors?.customers?.find((c) => c.id === selectedOrder?.customer_id) ||
+      actors?.customers?.[0]
+    )?.token || '';
 
-  // Subscribe to SSE for currently selected order using the exact customer token that owns the order
+  // Subscribe to ONE stable SSE stream per selected order (never reconnects on 650ms polls)
   useEffect(() => {
     if (sseRef.current) {
       sseRef.current.close();
       sseRef.current = null;
     }
-    if (!selectedOrderId || !actors?.customers?.length) return;
-    const orderObj = ordersRef.current.find((o) => o.id === selectedOrderId);
-    const ownerCust =
-      actors.customers.find((c) => c.id === orderObj?.customer_id) || actors.customers[0];
+    if (!selectedOrderId || !selectedOwnerToken) return;
 
     const es = new EventSource(
-      `/api/orders/${selectedOrderId}/track?token=${encodeURIComponent(ownerCust.token)}`
+      `/api/orders/${selectedOrderId}/track?token=${encodeURIComponent(selectedOwnerToken)}`
     );
     es.onmessage = (msg) => {
       const evt = JSON.parse(msg.data);
@@ -212,7 +223,7 @@ export default function App() {
       es.close();
       sseRef.current = null;
     };
-  }, [selectedOrderId, actors?.customers, updateRiderLocalCoords]);
+  }, [selectedOrderId, selectedOwnerToken, updateRiderLocalCoords]);
 
   const stopManualDrive = useCallback(() => {
     if (driveTimerRef.current) {

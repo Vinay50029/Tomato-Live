@@ -408,6 +408,19 @@ describe('Tomato Live Express API (M1, M2, M6, M7, Docs, Rate Limit)', () => {
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${riderToken}` },
       body: JSON.stringify({ status: 'DELIVERED' }),
     });
+
+    // After delivery, ETA must be 0 and AI support must never claim remaining ETA of 1 minute
+    const deliveredSup = await (
+      await fetch(`${baseUrl}/api/support/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
+        body: JSON.stringify({ order_id: o2.id, question: 'Why is it late?' }),
+      })
+    ).json();
+    assert.equal(deliveredSup.status, 'DELIVERED');
+    assert.equal(deliveredSup.eta_seconds, 0);
+    assert.equal(deliveredSup.eta_minutes, 0);
+    assert.ok(!deliveredSup.answer.includes('Estimated arrival'));
   });
 
   it('enforces Bonus rate limiting with 429 and Retry-After', async () => {

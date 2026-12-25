@@ -27,10 +27,13 @@ export function computeOrderEta(input) {
       input.riderLat != null && input.riderLng != null
         ? haversineKm(input.riderLat, input.riderLng, input.dropoffLat, input.dropoffLng)
         : legRestaurantToCustomerKm;
-    const sec = Math.max(30, Math.round((remainingKm / speed) * 3600));
+    if (remainingKm <= 0.05) {
+      return { etaSeconds: 0, etaMinutes: 0, distanceKm: 0 };
+    }
+    const sec = Math.max(15, Math.round((remainingKm / speed) * 3600));
     return {
       etaSeconds: sec,
-      etaMinutes: Math.max(1, Math.ceil(sec / 60)),
+      etaMinutes: Math.max(1, Math.round(sec / 60)),
       distanceKm: Number(remainingKm.toFixed(2)),
     };
   }
@@ -44,20 +47,21 @@ export function computeOrderEta(input) {
         input.pickupLng
       );
       const totalKm = toPickupKm + legRestaurantToCustomerKm;
+      const handoff = toPickupKm <= 0.05 ? 30 : HANDOFF_BUFFER_SECONDS;
       const sec = Math.max(
-        60,
-        Math.round((toPickupKm / speed) * 3600 + HANDOFF_BUFFER_SECONDS + deliveryTravelSec)
+        30,
+        Math.round((toPickupKm / speed) * 3600 + handoff + deliveryTravelSec)
       );
       return {
         etaSeconds: sec,
-        etaMinutes: Math.max(1, Math.ceil(sec / 60)),
+        etaMinutes: Math.max(1, Math.round(sec / 60)),
         distanceKm: Number(totalKm.toFixed(2)),
       };
     }
     const sec = Math.round(HANDOFF_BUFFER_SECONDS + 180 + deliveryTravelSec);
     return {
       etaSeconds: sec,
-      etaMinutes: Math.max(1, Math.ceil(sec / 60)),
+      etaMinutes: Math.max(1, Math.round(sec / 60)),
       distanceKm: Number(legRestaurantToCustomerKm.toFixed(2)),
     };
   }
@@ -66,7 +70,7 @@ export function computeOrderEta(input) {
   const sec = Math.round(PREP_BUFFER_SECONDS + HANDOFF_BUFFER_SECONDS + deliveryTravelSec);
   return {
     etaSeconds: sec,
-    etaMinutes: Math.max(1, Math.ceil(sec / 60)),
+    etaMinutes: Math.max(1, Math.round(sec / 60)),
     distanceKm: Number(legRestaurantToCustomerKm.toFixed(2)),
   };
 }

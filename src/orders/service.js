@@ -12,6 +12,7 @@ export function serializeOrderRow(row, riderLocation = null) {
     dropoffLng: row.dropoff_lng,
     riderLat: riderLocation?.lat ?? null,
     riderLng: riderLocation?.lng ?? null,
+    riderSpeedKmh: riderLocation?.speed_kmh ?? null,
   });
 
   let items = [];
@@ -240,7 +241,12 @@ export class OrderService {
     if (!riderId) return null;
     const live = await this.locationStore.getLocation(riderId);
     if (live) {
-      return { lat: live.lat, lng: live.lng, updated_at: live.updatedAt };
+      return {
+        lat: live.lat,
+        lng: live.lng,
+        speed_kmh: live.speedKmh ?? null,
+        updated_at: live.updatedAt,
+      };
     }
     const row = this.appDb.db
       .prepare(`SELECT lat, lng, last_seen_at FROM riders WHERE id = ?`)

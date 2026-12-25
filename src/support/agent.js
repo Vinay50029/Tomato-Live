@@ -88,6 +88,7 @@ export class SupportAgent {
   async toolGetRiderLocationAndEta(order) {
     let riderLat = null;
     let riderLng = null;
+    let riderSpeedKmh = null;
     let riderOnline = false;
     let lastSeenAt = null;
     let distanceToPickupKm = null;
@@ -102,6 +103,7 @@ export class SupportAgent {
       if (liveLoc) {
         riderLat = liveLoc.lat;
         riderLng = liveLoc.lng;
+        riderSpeedKmh = liveLoc.speedKmh ?? null;
         riderOnline = true;
         lastSeenAt = liveLoc.updatedAt;
       } else if (riderDb) {
@@ -129,6 +131,7 @@ export class SupportAgent {
       dropoffLng: order.dropoff_location.lng,
       riderLat,
       riderLng,
+      riderSpeedKmh,
     });
 
     return {
@@ -158,15 +161,16 @@ export class SupportAgent {
     }
 
     if (order.status === 'DELIVERED') {
-      const totalMins = order.delivered_at
-        ? Number(((order.delivered_at - order.created_at) / 60_000).toFixed(1))
+      const totalSec = order.delivered_at
+        ? Math.max(0, Math.round((order.delivered_at - order.created_at) / 1000))
         : 0;
+      const totalMins = Number((totalSec / 60).toFixed(1));
       return {
         is_delayed: totalMins > 45,
         reason: totalMins > 45 ? 'TRANSIT_DELAY' : 'NONE_ON_TRACK',
         delay_minutes: totalMins > 45 ? Number((totalMins - 45).toFixed(1)) : 0,
         ops_severity: totalMins > 45 ? 'medium' : 'low',
-        summary: `Order was delivered in ${totalMins} minutes.`,
+        summary: `Completed: total fulfillment time was ${totalMins} min (${totalSec}s). Remaining ETA: 0s.`,
       };
     }
 
@@ -328,42 +332,169 @@ export class SupportAgent {
     return parts.join(' ');
   }
 
-  async maybeRewriteWithGemini(question, groundedFacts, fallbackAnswer) {
-    if (!this.config.geminiApiKey) return fallbackAnswer;
-    try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(this.config.geminiApiKey)}`;
-      const resp = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text:
-                    `You are Tomato Live support. Answer the customer's question ONLY using the verified tool output JSON below. ` +
-                    `Never invent or alter the order status, ETA, or rider ID. Be concise (2-3 sentences).\n\n` +
-                    `Question: ${question}\n\nVerified Tool Output:\n${JSON.stringify(groundedFacts)}`,
-                },
-              ],
-            },
-          ],
-        }),
-        signal: AbortSignal.timeout(4000),
-      });
-      if (!resp.ok) return fallbackAnswer;
-      const data = await resp.json();
-      const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-      if (!text) return fallbackAnswer;
-      const realStatus = String(groundedFacts.order?.status ?? '');
-      if (realStatus && !text.toUpperCase().includes(realStatus)) {
-        return `${text} (Verified status: ${realStatus})`;
+  getToolDeclarations() {
+    return [
+      {
+        name: 'get_order',
+        description: 'Fetch current status, payment_status, timestamps, and rider assignment for an order.',
+        parameters: {
+          type: 'OBJECT',
+          properties: { order_id: { type: 'STRING' } },
+          required: ['order_id'],
+        },
+      },
+      {
+        name: 'get_order_events',
+        description: 'Fetch chronological audit events for an order.',
+        parameters: {
+          type: 'OBJECT',
+          properties: { order_id: { type: 'STRING' } },
+          required: ['order_id'],
+        },
+      },
+      {
+        name: 'get_dispatch_offers',
+        description: 'Fetch dispatch offer counts (expired, pending, accepted) and latest offer.',
+        parameters: {
+          type: 'OBJECT',
+          properties: { order_id: { type: 'STRING' } },
+          required: ['order_id'],
+        },
+      },
+      {
+        name: 'get_rider_location_and_eta',
+        description: 'Fetch assigned rider live GPS location, online status, distance, and ETA.',
+        parameters: {
+          type: 'OBJECT',
+          properties: { order_id: { type: 'STRING' } },
+          required: ['order_id'],
+        },
+      },
+      {
+        name: 'classify_delay',
+        description: 'Classify operational delay reason and severity from order state, offers, and rider telemetry.',
+        parameters: {
+          type: 'OBJECT',
+          properties: { order_id: { type: 'STRING' } },
+          required: ['order_id'],
+        },
+      },
+    ];
+  }
+
+  async runGeminiToolLoop(orderId, question) {
+    const key = this.config.geminiApiKey;
+    if (!key) return null;
+
+    const endpoints = key.startsWith('AQ.')
+      ? [
+          `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(key)}`,
+        ]
+      : [
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(key)}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`,
+        ];
+
+    const callEndpoint = async (body) => {
+      let lastErr = 'Gemini API unavailable';
+      for (const url of endpoints) {
+        try {
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(6000),
+          });
+          if (resp.ok) return { ok: true, data: await resp.json() };
+          lastErr = `HTTP ${resp.status}`;
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : String(err);
+        }
       }
-      return text;
-    } catch {
-      return fallbackAnswer;
+      return { ok: false, error: lastErr };
+    };
+
+    const contents = [
+      {
+        role: 'user',
+        parts: [
+          {
+            text:
+              `You are Tomato Live support assistant. Always inspect the live order data via tool calls before answering. ` +
+              `Never invent an order status, ETA, or rider ID. Keep your answer concise (2-3 sentences) and cite exact verified facts.\n\n` +
+              `Order ID: ${orderId}\nCustomer Question: ${question}`,
+          },
+        ],
+      },
+    ];
+
+    const executedCalls = [];
+    const order = this.toolGetOrder(orderId);
+    if (!order) return null;
+
+    const executeTool = async (name) => {
+      if (name === 'get_order') return this.toolGetOrder(orderId);
+      if (name === 'get_order_events') return this.toolGetOrderEvents(orderId);
+      if (name === 'get_dispatch_offers') return this.toolGetDispatchOffers(orderId);
+      if (name === 'get_rider_location_and_eta') return this.toolGetRiderLocationAndEta(order);
+      if (name === 'classify_delay') {
+        const offers = this.toolGetDispatchOffers(orderId);
+        const riderInfo = await this.toolGetRiderLocationAndEta(order);
+        return this.toolClassifyDelay(order, offers, riderInfo);
+      }
+      return { error: `Unknown tool: ${name}` };
+    };
+
+    for (let turn = 0; turn < 3; turn++) {
+      const res = await callEndpoint({
+        contents,
+        tools: [{ functionDeclarations: this.getToolDeclarations() }],
+      });
+      if (!res.ok) {
+        return { ok: false, error: res.error };
+      }
+
+      const candidateContent = res.data?.candidates?.[0]?.content;
+      const parts = candidateContent?.parts || [];
+      const fnCalls = parts.filter((p) => p.functionCall);
+
+      if (fnCalls.length > 0) {
+        contents.push({ role: 'model', parts });
+        const responseParts = [];
+        for (const p of fnCalls) {
+          const toolName = p.functionCall.name;
+          const result = await executeTool(toolName);
+          executedCalls.push({
+            tool: toolName,
+            arguments: { order_id: orderId },
+            result,
+          });
+          responseParts.push({
+            functionResponse: {
+              name: toolName,
+              response: { result },
+            },
+          });
+        }
+        contents.push({ role: 'user', parts: responseParts });
+        continue;
+      }
+
+      const text = parts
+        .map((p) => p.text || '')
+        .join('')
+        .trim();
+      if (text) {
+        const verifiedText = text.toUpperCase().includes(order.status)
+          ? text
+          : `${text} (Verified status: ${order.status})`;
+        return { ok: true, answer: verifiedText, executedCalls };
+      }
+      break;
     }
+
+    return { ok: false, error: 'Gemini did not return a text response' };
   }
 
   async ask({ orderId, question, authUser }) {
@@ -387,7 +518,7 @@ export class SupportAgent {
     const riderInfo = await this.toolGetRiderLocationAndEta(order);
     const delayClassification = this.toolClassifyDelay(order, offers, riderInfo);
 
-    const toolCalls = [
+    const baseToolCalls = [
       { tool: 'get_order', arguments: { order_id: orderId }, result: order },
       { tool: 'get_order_events', arguments: { order_id: orderId }, result: events },
       { tool: 'get_dispatch_offers', arguments: { order_id: orderId }, result: offers },
@@ -403,17 +534,31 @@ export class SupportAgent {
       offers
     );
 
-    const answer = await this.maybeRewriteWithGemini(
-      question,
-      { order, riderInfo, offers, delayClassification },
-      fallbackAnswer
-    );
+    let answer = fallbackAnswer;
+    let aiProvider = 'grounded-tool-engine';
+    let geminiNote = null;
+    let toolCalls = baseToolCalls;
+
+    if (this.config.geminiApiKey) {
+      const geminiRes = await this.runGeminiToolLoop(orderId, question);
+      if (geminiRes?.ok) {
+        answer = geminiRes.answer;
+        aiProvider = 'gemini-function-calling';
+        if (geminiRes.executedCalls.length > 0) {
+          toolCalls = geminiRes.executedCalls;
+        }
+      } else if (geminiRes?.error) {
+        geminiNote = `Gemini fallback (${geminiRes.error})`;
+      }
+    }
 
     return {
       order_id: order.id,
       status: order.status,
       payment_status: order.payment_status,
       answer,
+      ai_provider: aiProvider,
+      ...(geminiNote ? { gemini_note: geminiNote } : {}),
       eta_seconds: riderInfo.eta_seconds,
       eta_minutes: riderInfo.eta_minutes,
       delay_classification: delayClassification,
