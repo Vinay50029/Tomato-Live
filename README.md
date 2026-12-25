@@ -55,6 +55,95 @@ flowchart TD
 - **Containerization**: Docker, Docker Compose
 - **Testing & Simulation**: Node.js native test runner (`node --test`), `scripts/simulate.js`
 
+## Setup
+
+### Run Locally (Node.js)
+1. Install backend dependencies and build the React UI:
+   ```bash
+   npm install
+   npm run build:ui
+   ```
+2. Copy the example environment file and set your values:
+   ```bash
+   cp .env.example .env
+   ```
+3. Start the server:
+   ```bash
+   npm start
+   ```
+   The app runs on `http://localhost:3000` (if port `3000` is busy, run `PORT=3001 npm start`). Open `/docs` for OpenAPI docs.
+
+### Run with Docker Compose (with Redis)
+```bash
+docker compose up --build
+```
+
+### Run Tests & Simulator
+- Integration & unit tests (dispatch races, idempotency, state machine, webhook security, AI support):
+  ```bash
+  npm test
+  ```
+- Load simulator (300 orders and 100 moving riders):
+  ```bash
+  node scripts/simulate.js --orders=300 --riders=100
+  ```
+
+## Environment Variables (`.env.example`)
+All configuration flags live in [`.env.example`](.env.example):
+- `PORT`: Server port (default `3000`).
+- `JWT_SECRET`: Secret used to sign role JWT tokens.
+- `PAYMENT_WEBHOOK_SECRET`: Set to `whsec_aiopen_r2_test` for signed payment webhook verification.
+- `ENABLE_EVAL_HOOKS`: Set to `true` to enable `POST /api/eval/actors` for automated evaluation.
+- `REDIS_URL`: Optional Redis connection string (`redis://...`) for Redis GEO rider tracking (falls back to in-memory spatial grid when unset).
+- `SQLITE_PATH`: Path to the SQLite database file (`./data/tomato.db`).
+- `OFFER_TIMEOUT_MS`: Time a rider has to accept an offer (default `30000` ms / 30 seconds).
+- `RIDER_OFFLINE_TTL_MS`: Time before a silent rider goes offline (default `60000` ms / 60 seconds).
+- `DISPATCH_RADIUS_KM`: Search radius for nearest riders (default `5` km).
+- `RATE_LIMIT_ENABLED`, `RATE_LIMIT_WINDOW_MS`, `RATE_LIMIT_MAX_REQUESTS`: API rate limiting settings.
+- `GEMINI_API_KEY`: Optional Gemini API key for AI Support (falls back to the grounded tool-calling engine if empty).
+
+## Test Logins & Demo Access
+- **Interactive UI**: Open the app in any browser (including incognito). It automatically initializes a shared demo fleet of 8 riders and 3 restaurants so you can pin a location, place an order, pay, mark ready, accept as a rider, drive to pickup/dropoff, and ask AI Support without manual login.
+- **API / Automated Tests (`POST /api/eval/actors`)**: When `ENABLE_EVAL_HOOKS=true`, call `POST /api/eval/actors` with `{"riders": n, "restaurants": n, "customers": n, "near": {"lat", "lng"}, "rider_capacity": 2}` to generate ready-to-use JWT tokens and IDs for every role (`customer`, `restaurant`, `rider`).
+- **Role-Based Auth (`M1`)**: All protected endpoints accept `Authorization: Bearer <token>` JWTs for `customer`, `restaurant`, `rider`, and `admin` roles.
+
+## Feature Status
+
+| Requirement | Status | Summary |
+| --- | --- | --- |
+| **M1** Auth, Roles & Errors | Done | HS256 JWTs for `customer`, `restaurant`, `rider`, `admin`; Zod validation; one consistent error format |
+| **M2** Order State Machine | Done | Legal transitions (`PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`), cancellation before pickup, `Idempotency-Key` |
+| **M3** Rider Locations | Done | High-frequency pings via Redis GEO (or in-memory spatial grid) with 60s silent-rider offline expiry |
+| **M4** Async Dispatch | Done | Queue-driven worker, 30s offer window with fair rotation, atomic `BEGIN IMMEDIATE` CAS preventing double assignment or over-capacity |
+| **M5** Live Tracking & ETA | Done | Real-time SSE stream (`GET /api/orders/:id/track`) with live rider GPS and updating ETA |
+| **M6** Payment Webhooks | Done | Raw-body HMAC-SHA256 `X-Signature` check, replay protection, idempotent `webhook_events` table, order accepted only after payment |
+| **M7** AI Support | Done | `POST /api/support/ask` uses real tool calls (`get_order`, `get_order_events`, `get_dispatch_offers`, `get_rider_location_and_eta`, `classify_delay`) and never invents a status |
+| **G1** Dispatch Race Tests | Done | `npm test` covers concurrent accept races, capacity limits, timeouts, webhooks, and AI grounding |
+| **G2** Simulator Script | Done | `scripts/simulate.js` runs 100+ moving riders and 200–300 orders with 0 double assignments |
+| **Bonus** Batching, Surge & Rate Limit | Done | 2-order route batching (`ROUTE_BATCH`), surge-aware assignment, and configurable rate limiting |
+
+## Required Endpoints & AI Tool Names
+- **Order & Dispatch Contract**:
+  - `POST /api/orders` (requires `Idempotency-Key` header)
+  - `POST /api/orders/:id/status`
+  - `POST /api/riders/:id/location`
+  - `POST /api/riders/:id/offers/:offerId/accept`
+  - `GET /api/orders/:id`
+  - `GET /api/orders/:id/track` (SSE stream)
+  - `GET /docs` (OpenAPI / Swagger UI)
+- **Test Hooks & Webhooks**:
+  - `POST /api/eval/actors`
+  - `GET /api/riders/:id/offers`
+  - `POST /api/payments/webhook` (expects `X-Signature: t=<unix>,v1=<hex HMAC-SHA256>`)
+- **AI Support & Tools (`POST /api/support/ask`)**:
+  - `get_order`
+  - `get_order_events`
+  - `get_dispatch_offers`
+  - `get_rider_location_and_eta`
+  - `classify_delay`
+
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the system diagram, SQLite/Redis data model, and concurrency trade-offs.
+
 ## Present Errors That Need To Be Corrected
 - User location is not fixed — need to ask the user to place or plot the exact location they want. (Solved)
 - Coordination between `rider → restaurant` and then `rider (from restaurant) → customer location` is not accurate functionally. (Solved)
@@ -80,3 +169,8 @@ flowchart TD
 - **Cancel button**: Added a **Cancel Order** button that works before pickup and locks after pickup.
 - **Gemini AI Support**: Connected Gemini AI to real order data and showed a badge in the UI when Gemini answers.
 - **Accurate ETA & live updates**: Fixed ETA speed and `0s` arrival time, stopped repeated log messages, and made AI Support refresh automatically when the order status changes.
+
+## AI Usage Log
+- **AI Coding Assistant (Antigravity / Gemini)**: Used to scaffold the Express.js backend modules, SQLite atomic dispatch transactions, Redis GEO store, React 18 tracking UI, automated tests, and documentation (`README.md`, `ARCHITECTURE.md`).
+- **Gemini API (Runtime Feature)**: Integrated into `POST /api/support/ask` via function calling (`get_order`, `get_order_events`, `get_dispatch_offers`, `get_rider_location_and_eta`, `classify_delay`) so customer support answers are strictly grounded in live database state, with a deterministic fallback when no API key is set.
+- **Human Review & Testing**: All flows (two-leg dispatch, 30s offer rotation, cancellation, Redis GEO, SSE tracking, payment webhooks, and AI support) were manually tested in the live UI and verified with `npm test` and `scripts/simulate.js`.
