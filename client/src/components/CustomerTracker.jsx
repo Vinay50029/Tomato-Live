@@ -82,7 +82,9 @@ export default function CustomerTracker({
         </div>
 
         <div className="row-wrap">
-          <span className="badge">Status: {order.status}</span>
+          <span className={`badge ${order.status === 'CANCELLED' ? 'badge-tomato' : ''}`}>
+            Status: {order.status}
+          </span>
           <span className="badge">
             Rider: {order.assigned_rider_id || 'Awaiting Dispatch'}
           </span>

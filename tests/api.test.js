@@ -316,6 +316,100 @@ describe('Tomato Live Express API (M1, M2, M6, M7, Docs, Rate Limit)', () => {
     assert.equal(afterCancel.status, 409);
   });
 
+  it('enforces M2 cancellation rules across states and roles (allowed before PICKED_UP, blocked after)', async () => {
+    const o1 = await (
+      await fetch(`${baseUrl}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
+        body: JSON.stringify({ restaurant_id: restaurantId, items: [{ name: 'Wrap', quantity: 1, price: 150 }] }),
+      })
+    ).json();
+
+    const riderCancel = await fetch(`${baseUrl}/api/orders/${o1.id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${riderToken}` },
+      body: JSON.stringify({ status: 'CANCELLED' }),
+    });
+    assert.equal(riderCancel.status, 403);
+
+    const custCancel = await fetch(`${baseUrl}/api/orders/${o1.id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
+      body: JSON.stringify({ status: 'CANCELLED' }),
+    });
+    assert.equal(custCancel.status, 200);
+    assert.equal((await custCancel.json()).status, 'CANCELLED');
+
+    const o2 = await (
+      await fetch(`${baseUrl}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
+        body: JSON.stringify({ restaurant_id: restaurantId, items: [{ name: 'Bowl', quantity: 1, price: 220 }] }),
+      })
+    ).json();
+
+    const whBody = JSON.stringify({
+      id: 'evt_cancel_rule_2',
+      type: 'payment.succeeded',
+      data: { order_id: o2.id, amount: o2.total },
+    });
+    await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Signature': signWebhook(whBody) },
+      body: whBody,
+    });
+    await fetch(`${baseUrl}/api/orders/${o2.id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${restaurantToken}` },
+      body: JSON.stringify({ status: 'ACCEPTED' }),
+    });
+    await fetch(`${baseUrl}/api/riders/${riderId}/location`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${riderToken}` },
+      body: JSON.stringify({ lat: 12.9716, lng: 77.5946 }),
+    });
+
+    await fetch(`${baseUrl}/api/orders/${o2.id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${restaurantToken}` },
+      body: JSON.stringify({ status: 'READY' }),
+    });
+
+    await new Promise((r) => setTimeout(r, 120));
+    const offers = (
+      await (
+        await fetch(`${baseUrl}/api/riders/${riderId}/offers`, {
+          headers: { Authorization: `Bearer ${riderToken}` },
+        })
+      ).json()
+    ).offers;
+    const match = offers.find((of) => of.order_id === o2.id);
+    assert.ok(match);
+    await fetch(`${baseUrl}/api/riders/${riderId}/offers/${match.offer_id}/accept`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${riderToken}` },
+    });
+    await fetch(`${baseUrl}/api/orders/${o2.id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${riderToken}` },
+      body: JSON.stringify({ status: 'PICKED_UP' }),
+    });
+
+    const lateCancel = await fetch(`${baseUrl}/api/orders/${o2.id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
+      body: JSON.stringify({ status: 'CANCELLED' }),
+    });
+    assert.equal(lateCancel.status, 409);
+    assert.equal((await lateCancel.json()).error.code, 'INVALID_TRANSITION');
+
+    await fetch(`${baseUrl}/api/orders/${o2.id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${riderToken}` },
+      body: JSON.stringify({ status: 'DELIVERED' }),
+    });
+  });
+
   it('enforces Bonus rate limiting with 429 and Retry-After', async () => {
     const rlCtx = await buildApp({
       nodeEnv: 'test',

@@ -312,15 +312,22 @@ export default function App() {
     if (!order || !currentActors) return;
     const token =
       tokenOverride ||
-      (status === 'ACCEPTED' || status === 'READY'
-        ? currentActors.restaurants.find((r) => r.id === order.restaurant_id)?.token
-        : currentActors.riders.find((r) => r.id === order.assigned_rider_id)?.token);
+      (status === 'CANCELLED'
+        ? (currentActors.customers.find((c) => c.id === order.customer_id)?.token ||
+            currentActors.customers[0]?.token)
+        : status === 'ACCEPTED' || status === 'READY'
+          ? currentActors.restaurants.find((r) => r.id === order.restaurant_id)?.token
+          : currentActors.riders.find((r) => r.id === order.assigned_rider_id)?.token);
     try {
       const updated = await apiFetch(`/api/orders/${orderId}/status`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
         body: JSON.stringify({ status }),
       });
+      if (status === 'CANCELLED') {
+        stopManualDrive();
+        pollAllOffers();
+      }
       upsertOrder(updated);
       pushToast('info', `Order ${orderId.slice(-6)} → ${status}`);
       if (status === 'READY') {
@@ -984,6 +991,34 @@ export default function App() {
                       {selectedOrder.status === 'DELIVERED' && (
                         <div className="badge badge-emerald" style={{ justifySelf: 'start', padding: '0.45rem 0.8rem' }}>
                           ✓ Order Delivered to Pinned Location!
+                        </div>
+                      )}
+
+                      {selectedOrder.status === 'CANCELLED' && (
+                        <div className="badge badge-tomato" style={{ justifySelf: 'start', padding: '0.45rem 0.8rem' }}>
+                          ✕ Order Cancelled (Before Pickup)
+                        </div>
+                      )}
+
+                      {['PLACED', 'ACCEPTED', 'READY'].includes(selectedOrder.status) && (
+                        <div className="row-wrap" style={{ justifyContent: 'space-between', paddingBlockStart: '0.25rem', borderBlockStart: '1px solid var(--border)' }}>
+                          <span className="muted" style={{ fontSize: '0.75rem' }}>
+                            Cancellation allowed before PICKED_UP
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ borderColor: 'rgba(255,77,79,0.5)', color: '#fca5a5' }}
+                            onClick={() => transitionOrder(selectedOrder.id, 'CANCELLED')}
+                          >
+                            <X size={13} /> Cancel Order
+                          </button>
+                        </div>
+                      )}
+
+                      {selectedOrder.status === 'PICKED_UP' && (
+                        <div className="muted" style={{ fontSize: '0.75rem' }}>
+                          Cancellation disabled once order is PICKED_UP.
                         </div>
                       )}
                     </div>

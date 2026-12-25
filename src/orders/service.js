@@ -305,6 +305,9 @@ export class OrderService {
         tx.prepare(
           `UPDATE dispatch_offers SET status = 'CANCELLED', responded_at = ? WHERE order_id = ? AND status = 'PENDING'`
         ).run(now, orderId);
+        tx.prepare(
+          `UPDATE dispatch_queue SET status = 'DONE', updated_at = ? WHERE order_id = ? AND status IN ('PENDING', 'PROCESSING')`
+        ).run(now, orderId);
         if (row.assigned_rider_id) {
           tx.prepare(
             `UPDATE riders SET active_orders_count = MAX(0, active_orders_count - 1) WHERE id = ?`
