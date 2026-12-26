@@ -266,6 +266,29 @@ export const openApiSpec = {
         parameters: [
           { in: 'header', name: 'X-Signature', required: true, schema: { type: 'string' } },
         ],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['id', 'type', 'data'],
+                properties: {
+                  id: { type: 'string', example: 'evt_swagger_1' },
+                  type: { type: 'string', enum: ['payment.succeeded', 'payment.failed'], example: 'payment.succeeded' },
+                  data: {
+                    type: 'object',
+                    required: ['order_id', 'amount'],
+                    properties: {
+                      order_id: { type: 'string' },
+                      amount: { type: 'number', example: 300 },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
         responses: { 200: { description: 'Webhook processed' }, 401: { description: 'Invalid signature' } },
       },
     },
