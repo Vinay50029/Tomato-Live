@@ -13,7 +13,7 @@ import { AppError, formatError } from './errors.js';
 import { MemoryLocationStore } from './location/memoryStore.js';
 import { RedisLocationStore } from './location/redisStore.js';
 import { RateLimiter } from './middleware/rateLimit.js';
-import { openApiSpec } from './openapi.js';
+import { buildOpenApiSpec } from './openapi.js';
 import { OrderService } from './orders/service.js';
 import { PaymentService } from './payments/service.js';
 import { RealtimeHub } from './realtime/hub.js';
@@ -71,10 +71,58 @@ export async function buildApp(configOverrides = {}) {
   app.use(express.static(path.join(__dirname, '..', 'public')));
 
   // OpenAPI JSON spec & Swagger UI at /docs
+  const docSpec = buildOpenApiSpec({ enableEvalHooks: config.enableEvalHooks });
+  const swaggerSetupOptions = {
+    swaggerUrl: '/docs/json',
+    swaggerOptions: {
+      persistAuthorization: true,
+      ...(config.enableEvalHooks
+        ? {
+            requestInterceptor: async (req) => {
+              try {
+                const pathname = new URL(req.url, window.location.origin).pathname;
+                if (
+                  pathname === '/api/payments/webhook' &&
+                  String(req.method || '').toUpperCase() === 'POST' &&
+                  req.headers
+                ) {
+                  const sigKey = Object.keys(req.headers).find(
+                    (k) => k.toLowerCase() === 'x-signature'
+                  );
+                  const sigVal = sigKey ? String(req.headers[sigKey] || '').trim() : '';
+                  if (sigVal.toLowerCase() === 'auto') {
+                    const rawBody =
+                      typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {});
+                    req.body = rawBody;
+                    const signRes = await window.fetch('/api/eval/sign-webhook', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ raw_body: rawBody }),
+                    });
+                    if (signRes.ok) {
+                      const signed = await signRes.json();
+                      req.headers[sigKey] = signed.signature;
+                    }
+                  }
+                }
+              } catch (_err) {
+                // Fall through and let server verify X-Signature normally
+              }
+              return req;
+            },
+          }
+        : {}),
+    },
+  };
+
   app.get('/docs/json', (_req, res) => {
-    res.json(openApiSpec);
+    res.json(docSpec);
   });
-  app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
+  app.use(
+    '/docs',
+    swaggerUi.serveFiles(docSpec, swaggerSetupOptions),
+    swaggerUi.setup(docSpec, swaggerSetupOptions)
+  );
 
   // Mount payment webhook BEFORE express.json() so HMAC verification always receives exact raw body bytes
   app.use(createPaymentRouter({ paymentService }));

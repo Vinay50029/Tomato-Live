@@ -339,5 +339,40 @@ export function createEvalRouter({ appDb, locationStore, paymentService, config 
     })
   );
 
+  // Server-side HMAC signing helper for Swagger UI testing (keeps webhook secret off the client)
+  router.post(
+    '/api/eval/sign-webhook',
+    asyncHandler(async (req, res) => {
+      if (!config.enableEvalHooks) {
+        throw new AppError(404, 'NOT_FOUND', 'Eval hooks are disabled on this deployment');
+      }
+
+      let rawBody;
+      if (typeof req.body?.raw_body === 'string') {
+        rawBody = req.body.raw_body;
+      } else if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
+        rawBody = JSON.stringify(req.body);
+      } else {
+        throw new AppError(
+          400,
+          'VALIDATION_ERROR',
+          'Provide either { raw_body: string } or a non-empty webhook JSON payload'
+        );
+      }
+
+      const timestamp = Math.floor(Date.now() / 1000);
+      const digest = crypto
+        .createHmac('sha256', config.paymentWebhookSecret)
+        .update(`${timestamp}.${rawBody}`)
+        .digest('hex');
+
+      res.json({
+        signature: `t=${timestamp},v1=${digest}`,
+        timestamp,
+        raw_body: rawBody,
+      });
+    })
+  );
+
   return router;
 }

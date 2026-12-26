@@ -450,4 +450,94 @@ describe('Tomato Live Express API (M1, M2, M6, M7, Docs, Rate Limit)', () => {
       await rlCtx.close();
     }
   });
+
+  it('supports Swagger webhook signing helper while preserving strict M6 webhook verification', async () => {
+    const spec = await (await fetch(`${baseUrl}/docs/json`)).json();
+    assert.ok(spec.paths['/api/eval/simulate-payment']);
+    assert.ok(spec.paths['/api/eval/sign-webhook']);
+    const sigParam = spec.paths['/api/payments/webhook'].post.parameters.find(
+      (p) => p.name === 'X-Signature'
+    );
+    assert.equal(sigParam.example, 'auto');
+
+    const initJs = await (await fetch(`${baseUrl}/docs/swagger-ui-init.js`)).text();
+    assert.ok(initJs.includes('/api/eval/sign-webhook'));
+
+    const order = await (
+      await fetch(`${baseUrl}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
+        body: JSON.stringify({
+          restaurant_id: restaurantId,
+          items: [{ name: 'Dosa', quantity: 1, price: 180 }],
+        }),
+      })
+    ).json();
+
+    const rawWebhookBody = JSON.stringify(
+      {
+        id: 'evt_swagger_sign_test',
+        type: 'payment.succeeded',
+        data: { order_id: order.id, amount: order.total },
+      },
+      null,
+      2
+    );
+
+    // Direct API calls with literal X-Signature: auto must still fail strict M6 verification
+    const directAutoFail = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Signature': 'auto' },
+      body: rawWebhookBody,
+    });
+    assert.equal(directAutoFail.status, 401);
+
+    // Signing via eval helper produces a genuine HMAC signature accepted by /api/payments/webhook
+    const signRes = await fetch(`${baseUrl}/api/eval/sign-webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ raw_body: rawWebhookBody }),
+    });
+    assert.equal(signRes.status, 200);
+    const signed = await signRes.json();
+    assert.match(signed.signature, /^t=\d+,v1=[0-9a-f]{64}$/);
+
+    const whRes = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Signature': signed.signature },
+      body: rawWebhookBody,
+    });
+    assert.equal(whRes.status, 200);
+    const whOut = await whRes.json();
+    assert.equal(whOut.payment_status, 'SUCCEEDED');
+
+    // When eval hooks are disabled, eval routes return 404 and Swagger hides eval signing
+    const noEvalCtx = await buildApp({
+      nodeEnv: 'test',
+      dbPath: ':memory:',
+      enableEvalHooks: false,
+      rateLimitEnabled: false,
+    });
+    const noEvalSrv = await noEvalCtx.listen(0, '127.0.0.1');
+    const noEvalAddr = noEvalSrv.address();
+    assert(noEvalAddr && typeof noEvalAddr === 'object');
+    const noEvalUrl = `http://127.0.0.1:${noEvalAddr.port}`;
+    try {
+      const hiddenSign = await fetch(`${noEvalUrl}/api/eval/sign-webhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ raw_body: rawWebhookBody }),
+      });
+      assert.equal(hiddenSign.status, 404);
+
+      const prodSpec = await (await fetch(`${noEvalUrl}/docs/json`)).json();
+      assert.equal(prodSpec.paths['/api/eval/sign-webhook'], undefined);
+      assert.equal(prodSpec.paths['/api/eval/simulate-payment'], undefined);
+
+      const prodInitJs = await (await fetch(`${noEvalUrl}/docs/swagger-ui-init.js`)).text();
+      assert.ok(!prodInitJs.includes('/api/eval/sign-webhook'));
+    } finally {
+      await noEvalCtx.close();
+    }
+  });
 });
