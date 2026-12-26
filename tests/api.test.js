@@ -113,6 +113,8 @@ describe('Tomato Live Express API (M1, M2, M6, M7, Docs, Rate Limit)', () => {
 
     const uiRes = await fetch(`${baseUrl}/docs/`);
     assert.equal(uiRes.status, 200);
+    const docsHtml = await uiRes.text();
+    assert.ok(docsHtml.includes('error-responses-toggle-btn'));
   });
 
   it('enforces M1 JWT auth, role checks, validation, and consistent error format', async () => {
@@ -469,6 +471,16 @@ describe('Tomato Live Express API (M1, M2, M6, M7, Docs, Rate Limit)', () => {
     assert.ok(spec.components.schemas.PaymentWebhookResponse.required.includes('idempotent'));
     assert.ok(spec.components.schemas.AuthResponse.required.includes('token'));
     assert.ok(spec.components.schemas.SupportResponse.required.includes('grounded'));
+    assert.ok(spec.paths['/api/orders/{id}/status'].post.responses[403]);
+    assert.ok(spec.paths['/api/orders/{id}/status'].post.responses[404]);
+    assert.ok(spec.paths['/api/orders/{id}/status'].post.responses[409]);
+    assert.ok(spec.paths['/api/riders/{id}/offers/{offerId}/accept'].post.responses[403]);
+    assert.ok(spec.paths['/api/riders/{id}/offers/{offerId}/accept'].post.responses[404]);
+    assert.ok(spec.paths['/api/orders'].post.responses[429]);
+    assert.deepEqual(
+      spec.tags.map((t) => t.name),
+      ['Ops', 'Auth', 'Orders', 'Riders', 'Dispatch', 'Tracking', 'Payments', 'AI Support', 'Eval']
+    );
 
     const initJs = await (await fetch(`${baseUrl}/docs/swagger-ui-init.js`)).text();
     assert.ok(initJs.includes('/api/eval/sign-webhook'));

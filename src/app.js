@@ -72,8 +72,149 @@ export async function buildApp(configOverrides = {}) {
 
   // OpenAPI JSON spec & Swagger UI at /docs
   const docSpec = buildOpenApiSpec({ enableEvalHooks: config.enableEvalHooks });
+  const swaggerCustomCss = `
+    .swagger-ui table.responses-table:not(.live-responses-table) tr.response.error-response-hidden {
+      display: none;
+    }
+    .swagger-ui tr.error-responses-toggle-row td {
+      padding: 8px 0 4px 0 !important;
+      border-bottom: none !important;
+    }
+    .swagger-ui button.error-responses-toggle-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 7px 12px;
+      border-radius: 4px;
+      border: 1px solid rgba(128, 128, 128, 0.35);
+      background: rgba(128, 128, 128, 0.08);
+      color: inherit;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: left;
+    }
+    .swagger-ui button.error-responses-toggle-btn:hover {
+      background: rgba(128, 128, 128, 0.16);
+    }
+    .swagger-ui button.error-responses-toggle-btn .toggle-hint {
+      font-weight: 400;
+      opacity: 0.75;
+    }
+  `;
+
+  const swaggerCustomJs = `
+    (function () {
+      const openTables = new Map();
+      let scheduled = false;
+
+      function getTableKey(table, index) {
+        if (table.id) return table.id;
+        const op = table.closest('.opblock');
+        return (op && op.id) || ('responses-table-' + index);
+      }
+
+      function syncResponseDropdowns() {
+        scheduled = false;
+        const tables = document.querySelectorAll('table.responses-table:not(.live-responses-table)');
+        tables.forEach((table, idx) => {
+          const tbody = table.tBodies && table.tBodies[0];
+          if (!tbody) return;
+          const allRows = Array.from(tbody.children).filter((el) => el.tagName === 'TR');
+          const responseRows = allRows.filter((tr) => tr.classList.contains('response') && tr.dataset.code);
+          const errorRows = responseRows.filter((tr) => {
+            const code = Number(tr.dataset.code);
+            return Number.isFinite(code) && code >= 400;
+          });
+          if (errorRows.length === 0) return;
+
+          const key = getTableKey(table, idx);
+          const isOpen = openTables.get(key) === true;
+          const codesLabel = errorRows.map((tr) => tr.dataset.code).join(', ');
+          const colCount = (table.tHead && table.tHead.rows[0] ? table.tHead.rows[0].cells.length : 3) || 3;
+
+          let toggleRow = tbody.querySelector(':scope > tr.error-responses-toggle-row');
+          if (!toggleRow) {
+            toggleRow = document.createElement('tr');
+            toggleRow.className = 'error-responses-toggle-row';
+            const td = document.createElement('td');
+            td.colSpan = colCount;
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'error-responses-toggle-btn';
+            const labelSpan = document.createElement('span');
+            labelSpan.className = 'toggle-label';
+            const hintSpan = document.createElement('span');
+            hintSpan.className = 'toggle-hint';
+            btn.appendChild(labelSpan);
+            btn.appendChild(hintSpan);
+            btn.addEventListener('click', () => {
+              const next = !(openTables.get(key) === true);
+              openTables.set(key, next);
+              scheduleSync();
+            });
+            td.appendChild(btn);
+            toggleRow.appendChild(td);
+            tbody.insertBefore(toggleRow, errorRows[0]);
+          } else if (toggleRow.nextElementSibling !== errorRows[0]) {
+            tbody.insertBefore(toggleRow, errorRows[0]);
+          }
+
+          const btn = toggleRow.querySelector('button.error-responses-toggle-btn');
+          if (btn) {
+            btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+            const arrow = isOpen ? '▾' : '▸';
+            const expectedLabel = arrow + ' Error Responses (' + codesLabel + ')';
+            const expectedHint = isOpen ? 'Hide error codes' : 'Show error codes';
+            const labelSpan = btn.querySelector('.toggle-label');
+            const hintSpan = btn.querySelector('.toggle-hint');
+            if (labelSpan && labelSpan.textContent !== expectedLabel) {
+              labelSpan.textContent = expectedLabel;
+            }
+            if (hintSpan && hintSpan.textContent !== expectedHint) {
+              hintSpan.textContent = expectedHint;
+            }
+          }
+
+          errorRows.forEach((tr) => {
+            if (isOpen) {
+              tr.classList.remove('error-response-hidden');
+            } else {
+              tr.classList.add('error-response-hidden');
+            }
+          });
+        });
+      }
+
+      function scheduleSync() {
+        if (scheduled) return;
+        scheduled = true;
+        window.requestAnimationFrame(syncResponseDropdowns);
+      }
+
+      function initObserver() {
+        const root = document.getElementById('swagger-ui') || document.body;
+        if (!root) return;
+        const observer = new MutationObserver(scheduleSync);
+        observer.observe(root, { childList: true, subtree: true });
+        scheduleSync();
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initObserver);
+      } else {
+        initObserver();
+      }
+    })();
+  `;
+
   const swaggerSetupOptions = {
     swaggerUrl: '/docs/json',
+    customCss: swaggerCustomCss,
+    customJsStr: swaggerCustomJs,
     swaggerOptions: {
       persistAuthorization: true,
       ...(config.enableEvalHooks

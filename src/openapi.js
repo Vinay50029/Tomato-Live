@@ -1,4 +1,12 @@
 export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
+  const errRef = (description) => ({
+    description,
+    content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+  });
+  const rateLimit429 = {
+    429: errRef('Rate limit exceeded (`RATE_LIMIT_EXCEEDED`; includes `Retry-After` header)'),
+  };
+
   const evalPaths = enableEvalHooks
     ? {
         '/api/eval/actors': {
@@ -30,7 +38,12 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
                 },
               },
             },
-            responses: { 201: { description: 'Actors created' } },
+            responses: {
+              201: { description: 'Actors created (`riders`, `restaurants`, `customers` with JWT tokens)' },
+              400: errRef('Invalid eval actors payload (`VALIDATION_ERROR`)'),
+              404: errRef('Eval hooks are disabled (`NOT_FOUND`)'),
+              ...rateLimit429,
+            },
           },
         },
         '/api/eval/simulate-payment': {
@@ -62,9 +75,11 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
               200: {
                 description:
                   'Simulated payment webhook processed (`idempotent: false` = newly processed, `idempotent: true` = already processed earlier)',
+                content: { 'application/json': { schema: { $ref: '#/components/schemas/PaymentWebhookResponse' } } },
               },
-              400: { description: 'Amount mismatch or validation error' },
-              404: { description: 'Order not found' },
+              400: errRef('Missing `order_id` (`VALIDATION_ERROR`) or `AMOUNT_MISMATCH`'),
+              404: errRef('Order not found (`ORDER_NOT_FOUND`) or eval hooks disabled (`NOT_FOUND`)'),
+              ...rateLimit429,
             },
           },
         },
@@ -90,11 +105,30 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
                 },
               },
             },
-            responses: { 200: { description: 'Signed header returned' } },
+            responses: {
+              200: { description: 'Signed header returned (`signature`, `timestamp`, `raw_body`)' },
+              400: errRef('Missing or empty payload (`VALIDATION_ERROR`)'),
+              404: errRef('Eval hooks disabled (`NOT_FOUND`)'),
+              ...rateLimit429,
+            },
           },
         },
       }
     : {};
+
+  const tags = [
+    { name: 'Ops', description: 'Service health check' },
+    { name: 'Auth', description: 'M1 — JWT authentication, roles, and registration' },
+    { name: 'Orders', description: 'M2 — Order creation, idempotency, and state transitions' },
+    { name: 'Riders', description: 'M3 — Rider 5s GPS ingestion and online/offline status' },
+    { name: 'Dispatch', description: 'M4 — Async rider dispatch offers and atomic offer acceptance' },
+    { name: 'Tracking', description: 'M5 — Realtime SSE tracking and dynamic ETA' },
+    { name: 'Payments', description: 'M6 — Signed and idempotent payment webhooks' },
+    { name: 'AI Support', description: 'M7 — Grounded tool-calling support and delay classification' },
+    ...(enableEvalHooks
+      ? [{ name: 'Eval', description: 'Evaluation and Swagger testing hooks (ENABLE_EVAL_HOOKS=true)' }]
+      : []),
+  ];
 
   return {
     openapi: '3.0.3',
@@ -104,6 +138,7 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
       description:
         'Real-time food delivery order state machine, async rider dispatch, 5s location ingestion, SSE live tracking, signed payment webhooks, and grounded AI support.',
     },
+    tags,
     components: {
       securitySchemes: {
         bearerAuth: {
@@ -357,6 +392,7 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
               description: 'Service healthy',
               content: { 'application/json': { schema: { $ref: '#/components/schemas/HealthResponse' } } },
             },
+            ...rateLimit429,
           },
         },
       },
@@ -386,13 +422,12 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
           },
           responses: {
             201: {
-              description: 'Registered',
+              description: 'Registered and JWT issued',
               content: { 'application/json': { schema: { $ref: '#/components/schemas/AuthResponse' } } },
             },
-            409: {
-              description: 'Email exists',
-              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
-            },
+            400: errRef('Invalid registration payload (`VALIDATION_ERROR` or `INVALID_JSON`)'),
+            409: errRef('An account with this email already exists (`EMAIL_EXISTS`)'),
+            ...rateLimit429,
           },
         },
       },
@@ -420,10 +455,9 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
               description: 'JWT issued',
               content: { 'application/json': { schema: { $ref: '#/components/schemas/AuthResponse' } } },
             },
-            401: {
-              description: 'Invalid credentials',
-              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
-            },
+            400: errRef('Invalid login payload (`VALIDATION_ERROR`)'),
+            401: errRef('Invalid email or password (`INVALID_CREDENTIALS`)'),
+            ...rateLimit429,
           },
         },
       },
@@ -468,10 +502,12 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
               },
               content: { 'application/json': { schema: { $ref: '#/components/schemas/Order' } } },
             },
-            409: {
-              description: 'Idempotency conflict (same `Idempotency-Key` reused with a different request body)',
-              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
-            },
+            400: errRef('Invalid order payload, coordinates, or non-positive total (`VALIDATION_ERROR`)'),
+            401: errRef('Missing or invalid Bearer JWT (`UNAUTHORIZED`)'),
+            403: errRef('Only `customer` or `admin` roles can place orders (`FORBIDDEN`)'),
+            404: errRef('Restaurant or customer record not found (`RESTAURANT_NOT_FOUND` / `CUSTOMER_NOT_FOUND`)'),
+            409: errRef('Same `Idempotency-Key` reused with a different request payload (`IDEMPOTENCY_CONFLICT`)'),
+            ...rateLimit429,
           },
         },
       },
@@ -494,10 +530,10 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
               description: 'Order details',
               content: { 'application/json': { schema: { $ref: '#/components/schemas/Order' } } },
             },
-            404: {
-              description: 'Not found',
-              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
-            },
+            401: errRef('Missing or invalid Bearer JWT (`UNAUTHORIZED`)'),
+            403: errRef('Caller does not own or have access to this order (`FORBIDDEN`)'),
+            404: errRef('Order not found (`ORDER_NOT_FOUND`)'),
+            ...rateLimit429,
           },
         },
       },
@@ -534,13 +570,15 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
           },
           responses: {
             200: {
-              description: 'Status updated',
+              description: 'Order status updated',
               content: { 'application/json': { schema: { $ref: '#/components/schemas/Order' } } },
             },
-            409: {
-              description: 'Illegal transition or payment required',
-              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
-            },
+            400: errRef('Invalid or unknown status value (`VALIDATION_ERROR` / `INVALID_STATUS`)'),
+            401: errRef('Missing or invalid Bearer JWT (`UNAUTHORIZED`)'),
+            403: errRef('Actor role/ID is not permitted to perform this status transition (`FORBIDDEN`)'),
+            404: errRef('Order not found (`ORDER_NOT_FOUND`)'),
+            409: errRef('Illegal state transition, payment not succeeded before `ACCEPTED`, or no rider assigned (`INVALID_TRANSITION` / `PAYMENT_REQUIRED` / `NO_RIDER_ASSIGNED`)'),
+            ...rateLimit429,
           },
         },
       },
@@ -557,8 +595,21 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
               schema: { type: 'string' },
               description: 'Order ID (`ord_...` returned by `POST /api/orders`)',
             },
+            {
+              in: 'query',
+              name: 'token',
+              required: false,
+              schema: { type: 'string' },
+              description: 'Optional JWT alternative to the `Authorization: Bearer` header for browser EventSource clients',
+            },
           ],
-          responses: { 200: { description: 'text/event-stream SSE stream' } },
+          responses: {
+            200: { description: 'text/event-stream SSE stream (`order.snapshot`, `order.status`, `rider.assigned`, `rider.location`)' },
+            401: errRef('Missing or invalid JWT token (`UNAUTHORIZED`)'),
+            403: errRef('Caller does not have access to track this order (`FORBIDDEN`)'),
+            404: errRef('Order not found (`ORDER_NOT_FOUND`)'),
+            ...rateLimit429,
+          },
         },
       },
       '/api/riders/{id}/location': {
@@ -593,7 +644,14 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
               },
             },
           },
-          responses: { 200: { description: 'Location ingested' } },
+          responses: {
+            200: { description: 'Location ingested (`ok`, `rider_id`, `is_online`, `lat`, `lng`, `updated_at`, `active_orders_updated`)' },
+            400: errRef('Invalid coordinates, heading, speed, or accuracy (`VALIDATION_ERROR`)'),
+            401: errRef('Missing or invalid Bearer JWT (`UNAUTHORIZED`)'),
+            403: errRef('Only the matching rider or `admin` can update this rider location (`FORBIDDEN`)'),
+            404: errRef('Rider not found (`RIDER_NOT_FOUND`)'),
+            ...rateLimit429,
+          },
         },
       },
       '/api/riders/{id}/offers': {
@@ -612,7 +670,7 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
           ],
           responses: {
             200: {
-              description: 'Active offers list',
+              description: 'Active pending dispatch offers list',
               content: {
                 'application/json': {
                   schema: {
@@ -625,6 +683,10 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
                 },
               },
             },
+            401: errRef('Missing or invalid Bearer JWT (`UNAUTHORIZED`)'),
+            403: errRef('Only the matching rider or `admin` can view these offers (`FORBIDDEN`)'),
+            404: errRef('Rider not found (`RIDER_NOT_FOUND`)'),
+            ...rateLimit429,
           },
         },
       },
@@ -650,11 +712,12 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
             },
           ],
           responses: {
-            200: { description: 'Offer accepted' },
-            409: {
-              description: 'Expired or conflict',
-              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
-            },
+            200: { description: 'Offer accepted (`offer_id`, `order_id`, `rider_id`, `status`, `order`, `rider_active_orders`, `rider_capacity`)' },
+            401: errRef('Missing or invalid Bearer JWT (`UNAUTHORIZED`)'),
+            403: errRef('Not a rider/admin or offer belongs to a different rider (`FORBIDDEN`)'),
+            404: errRef('Dispatch offer, order, or rider not found (`OFFER_NOT_FOUND` / `ORDER_NOT_FOUND` / `RIDER_NOT_FOUND`)'),
+            409: errRef('Offer expired, already handled, order not `READY`/already assigned, or rider at max capacity (`OFFER_EXPIRED` / `OFFER_NOT_ACTIVE` / `ORDER_NOT_READY` / `ORDER_ALREADY_ASSIGNED` / `RIDER_CAPACITY_EXCEEDED`)'),
+            ...rateLimit429,
           },
         },
       },
@@ -700,18 +763,10 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
                 },
               },
             },
-            400: {
-              description: 'Validation error or amount mismatch',
-              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
-            },
-            401: {
-              description: 'Invalid or missing signature',
-              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
-            },
-            404: {
-              description: 'Order not found',
-              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
-            },
+            400: errRef('Malformed JSON, missing fields, or amount mismatch (`INVALID_JSON` / `VALIDATION_ERROR` / `AMOUNT_MISMATCH`)'),
+            401: errRef('Missing, expired, or invalid HMAC signature (`MISSING_SIGNATURE` / `WEBHOOK_TIMESTAMP_EXPIRED` / `INVALID_SIGNATURE`)'),
+            404: errRef('Target order not found (`ORDER_NOT_FOUND`)'),
+            ...rateLimit429,
           },
         },
       },
@@ -733,6 +788,11 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
               description: 'Grounded support response',
               content: { 'application/json': { schema: { $ref: '#/components/schemas/SupportResponse' } } },
             },
+            400: errRef('Missing `order_id` or missing `question`/`message`/`query` (`VALIDATION_ERROR`)'),
+            401: errRef('Missing or invalid Bearer JWT (`UNAUTHORIZED`)'),
+            403: errRef('Caller is not authorized to query support for this order (`FORBIDDEN`)'),
+            404: errRef('Order not found (`ORDER_NOT_FOUND`)'),
+            ...rateLimit429,
           },
         },
       },
