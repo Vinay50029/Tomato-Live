@@ -1,3 +1,32 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/**
+ * Loads a local .env file if present without overriding environment variables
+ * already provided by the shell, Docker, or hosting platforms like Render.
+ * @param {string} [customPath]
+ */
+export function loadLocalEnvFile(customPath) {
+  if (typeof process.loadEnvFile !== 'function') return false;
+  const candidates = customPath
+    ? [customPath]
+    : [
+        path.resolve(process.cwd(), '.env'),
+        path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.env'),
+      ];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    if (fs.existsSync(candidate)) {
+      process.loadEnvFile(candidate);
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Loads application configuration from environment variables with optional overrides.
  * @param {Partial<ReturnType<typeof loadConfig>>} overrides

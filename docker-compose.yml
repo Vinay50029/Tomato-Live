@@ -25,6 +25,7 @@ services:
       ENABLE_EVAL_HOOKS: "true"
       RATE_LIMIT_ENABLED: "true"
       RATE_LIMIT_MAX_REQUESTS: "600"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
     volumes:
       - tomato_data:/app/data
     depends_on:

@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { buildApp } from '../src/app.js';
+import { loadLocalEnvFile } from '../src/config.js';
 
 const WEBHOOK_SECRET = 'whsec_aiopen_r2_test';
 
@@ -560,6 +564,33 @@ describe('Tomato Live Express API (M1, M2, M6, M7, Docs, Rate Limit)', () => {
       assert.ok(!prodInitJs.includes('/api/eval/sign-webhook'));
     } finally {
       await noEvalCtx.close();
+    }
+  });
+
+  it('loads local .env when present without overriding existing host env vars', () => {
+    const tmpEnv = path.join(os.tmpdir(), `tomato_live_env_test_${process.pid}.env`);
+    const prevHostKey = process.env.TOMATO_TEST_HOST_VAR;
+    const prevFileKey = process.env.TOMATO_TEST_FILE_VAR;
+
+    try {
+      process.env.TOMATO_TEST_HOST_VAR = 'render_secret_value';
+      delete process.env.TOMATO_TEST_FILE_VAR;
+
+      assert.equal(loadLocalEnvFile(`${tmpEnv}.missing`), false);
+
+      fs.writeFileSync(
+        tmpEnv,
+        'TOMATO_TEST_HOST_VAR=local_value\nTOMATO_TEST_FILE_VAR=local_gemini_key\n'
+      );
+      assert.equal(loadLocalEnvFile(tmpEnv), true);
+      assert.equal(process.env.TOMATO_TEST_HOST_VAR, 'render_secret_value');
+      assert.equal(process.env.TOMATO_TEST_FILE_VAR, 'local_gemini_key');
+    } finally {
+      if (fs.existsSync(tmpEnv)) fs.unlinkSync(tmpEnv);
+      if (prevHostKey === undefined) delete process.env.TOMATO_TEST_HOST_VAR;
+      else process.env.TOMATO_TEST_HOST_VAR = prevHostKey;
+      if (prevFileKey === undefined) delete process.env.TOMATO_TEST_FILE_VAR;
+      else process.env.TOMATO_TEST_FILE_VAR = prevFileKey;
     }
   });
 });
