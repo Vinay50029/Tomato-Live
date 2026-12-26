@@ -185,3 +185,21 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the system diagram, SQLite/Redis da
 - **AI Coding Assistant (Antigravity / Gemini)**: Used to scaffold the Express.js backend modules, SQLite atomic dispatch transactions, Redis GEO store, React 18 tracking UI, automated tests, and documentation (`README.md`, `ARCHITECTURE.md`).
 - **Gemini API (Runtime Feature)**: Integrated into `POST /api/support/ask` via function calling (`get_order`, `get_order_events`, `get_dispatch_offers`, `get_rider_location_and_eta`, `classify_delay`) so customer support answers are strictly grounded in live database state, with a deterministic fallback when no API key is set.
 - **Human Review & Testing**: All flows (two-leg dispatch, 30s offer rotation, cancellation, Redis GEO, SSE tracking, payment webhooks, and AI support) were manually tested in the live UI and verified with `npm test` and `scripts/simulate.js`.
+
+## Updates & Problems Solved (Dec 26–27)
+
+### Questions & Issues Faced
+- **`/api/eval/simulate-payment` vs `/api/eval/sign-webhook`**: What are both endpoints for, and why couldn't `POST /api/payments/webhook` be tested directly in Swagger UI?
+- **Rider speed (`"speed_kmh": 25`)**: Is `speed_kmh` actually used in ETA calculations?
+- **Idempotency & `"id"` inputs**: What do `idempotent: true` and `idempotent: false` mean in Payments, how does `/api/orders` handle idempotency, and which `id` (`ord_...`, `rest_...`, `rid_...`, `off_...`, `evt_...`) goes into each input?
+- **Swagger Schemas & Missing Error Codes**: The `Schemas` section was minimal, error codes like `403` and `404` were undocumented in Swagger UI, and listing all error codes open made endpoints too long.
+- **Swagger Section Order**: Needed sections ordered cleanly according to the problem statement.
+- **Gemini AI Support (Local & Render)**: Was AI Support using Gemini, and how to make it work both locally and on Render without pushing any API key or `.env.example` to Git?
+
+### What We Solved (In Simple Terms)
+- **Swagger Payment Testing**: Kept strict HMAC-SHA256 verification on `POST /api/payments/webhook` and added `POST /api/eval/sign-webhook` + `X-Signature: auto` in Swagger UI so the server signs test webhook payloads safely without exposing `PAYMENT_WEBHOOK_SECRET` in browser JS. (`POST /api/eval/simulate-payment` remains the one-step demo shortcut to mark an order paid.)
+- **Live Rider Speed**: Confirmed `speed_kmh` is stored on GPS pings and used by `computeOrderEta` whenever it is between `8` and `55` km/h (falling back to `25` km/h otherwise).
+- **Clear Idempotency & ID Hints**: Documented `idempotent: false` (first time processed) vs `idempotent: true` (duplicate event ignored) on `POST /api/payments/webhook`, documented `Idempotency-Key` + `Idempotent-Replayed: true` header on `POST /api/orders`, and labeled every `id` parameter (`rest_...`, `ord_...`, `rid_...`, `off_...`, `evt_...`).
+- **Detailed Schemas & Collapsible Error Dropdown**: Added 14 complete schemas in `components.schemas`, documented `400`, `401`, `403`, `404`, `409`, and `429` across all 15 endpoints, and added a **Error Responses** dropdown in Swagger UI (closed by default, click to open/close).
+- **Problem Statement Section Order**: Ordered Swagger UI sections by milestone (`Ops` → `Auth M1` → `Orders M2` → `Riders M3` → `Dispatch M4` → `Tracking M5` → `Payments M6` → `AI Support M7` → `Eval`).
+- **Gemini AI Locally & on Render Safely**: Added automatic `.env` loading at startup (`loadLocalEnvFile` in `src/index.js`) that never overrides Render/Docker environment variables, ignored `.env` and `.env.*` in `.gitignore` and `.dockerignore`, and removed `.env.example` from the repo and Git commit history.
