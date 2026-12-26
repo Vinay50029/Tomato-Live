@@ -37,6 +37,8 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
           post: {
             tags: ['Eval'],
             summary: 'Test hook: sign and dispatch a payment.succeeded webhook server-side for an order',
+            description:
+              'Creates a fresh `evt_demo_...` event ID, signs it server-side, and runs the payment webhook handler (`idempotent: false` for the generated new event, `idempotent: true` if an event ID was already processed).',
             requestBody: {
               required: true,
               content: {
@@ -45,7 +47,11 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
                     type: 'object',
                     required: ['order_id'],
                     properties: {
-                      order_id: { type: 'string', example: 'ord_123456' },
+                      order_id: {
+                        type: 'string',
+                        description: 'Order ID to mark paid (`ord_...` returned by `POST /api/orders`)',
+                        example: 'ord_123456',
+                      },
                       amount: { type: 'number', example: 300 },
                     },
                   },
@@ -53,7 +59,10 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
               },
             },
             responses: {
-              200: { description: 'Simulated payment webhook processed' },
+              200: {
+                description:
+                  'Simulated payment webhook processed (`idempotent: false` = newly processed, `idempotent: true` = already processed earlier)',
+              },
               400: { description: 'Amount mismatch or validation error' },
               404: { description: 'Order not found' },
             },
@@ -69,7 +78,8 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
                 'application/json': {
                   schema: {
                     type: 'object',
-                    description: 'Provide raw_body string or a webhook JSON object to sign',
+                    description:
+                      'Provide `raw_body` string (with unique event `id` like `evt_...` and target `order_id` like `ord_...`) or a webhook JSON object to sign',
                     properties: {
                       raw_body: {
                         type: 'string',
@@ -105,34 +115,234 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
       schemas: {
         ErrorResponse: {
           type: 'object',
+          required: ['error'],
           properties: {
             error: {
               type: 'object',
               required: ['code', 'message'],
               properties: {
-                code: { type: 'string' },
-                message: { type: 'string' },
+                code: { type: 'string', example: 'VALIDATION_ERROR' },
+                message: { type: 'string', example: 'Invalid request payload' },
                 details: {},
               },
             },
           },
         },
+        Coordinates: {
+          type: 'object',
+          required: ['lat', 'lng'],
+          properties: {
+            lat: { type: 'number', minimum: -90, maximum: 90, example: 12.9716 },
+            lng: { type: 'number', minimum: -180, maximum: 180, example: 77.5946 },
+          },
+        },
+        RiderLocation: {
+          type: 'object',
+          required: ['lat', 'lng', 'updated_at'],
+          properties: {
+            lat: { type: 'number', example: 12.9718 },
+            lng: { type: 'number', example: 77.595 },
+            speed_kmh: { type: 'number', nullable: true, example: 25 },
+            updated_at: { type: 'integer', example: 1798293203764 },
+          },
+        },
+        OrderItem: {
+          type: 'object',
+          required: ['name', 'quantity', 'price'],
+          properties: {
+            name: { type: 'string', example: 'Margherita Pizza' },
+            quantity: { type: 'integer', minimum: 1, example: 1 },
+            price: { type: 'number', minimum: 0, example: 300 },
+          },
+        },
+        DispatchOffer: {
+          type: 'object',
+          required: ['offer_id', 'order_id', 'attempt_number', 'distance_km', 'strategy', 'expires_at', 'created_at'],
+          properties: {
+            offer_id: { type: 'string', example: 'off_1393bd156efc45a4' },
+            order_id: { type: 'string', example: 'ord_491cdfcd1964411e' },
+            rider_id: { type: 'string', example: 'rid_4e9dc759_1' },
+            status: { type: 'string', enum: ['PENDING', 'ACCEPTED', 'EXPIRED', 'SUPERSEDED', 'CANCELLED', 'REJECTED'] },
+            attempt_number: { type: 'integer', example: 1 },
+            distance_km: { type: 'number', example: 0.78 },
+            strategy: { type: 'string', example: 'NEAREST' },
+            expires_at: { type: 'integer' },
+            created_at: { type: 'integer' },
+          },
+        },
         Order: {
           type: 'object',
-          required: ['id', 'status', 'total'],
+          required: [
+            'id',
+            'customer_id',
+            'restaurant_id',
+            'status',
+            'payment_status',
+            'total',
+            'items',
+            'pickup_location',
+            'dropoff_location',
+            'eta_seconds',
+            'eta_minutes',
+            'distance_km',
+            'created_at',
+            'updated_at',
+          ],
           properties: {
-            id: { type: 'string' },
-            customer_id: { type: 'string' },
-            restaurant_id: { type: 'string' },
-            assigned_rider_id: { type: 'string', nullable: true },
+            id: { type: 'string', example: 'ord_491cdfcd1964411e' },
+            customer_id: { type: 'string', example: 'cust_4e9dc759_1' },
+            restaurant_id: { type: 'string', example: 'rest_4e9dc759_1' },
+            assigned_rider_id: { type: 'string', nullable: true, example: 'rid_4e9dc759_1' },
             status: {
               type: 'string',
               enum: ['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED'],
             },
             payment_status: { type: 'string', enum: ['PENDING', 'SUCCEEDED', 'FAILED'] },
-            total: { type: 'number' },
+            total: { type: 'number', example: 300 },
+            items: { type: 'array', items: { $ref: '#/components/schemas/OrderItem' } },
+            pickup_location: { $ref: '#/components/schemas/Coordinates' },
+            dropoff_location: { $ref: '#/components/schemas/Coordinates' },
+            rider_location: { nullable: true, allOf: [{ $ref: '#/components/schemas/RiderLocation' }] },
+            eta_seconds: { type: 'integer', example: 700 },
+            eta_minutes: { type: 'integer', example: 12 },
+            distance_km: { type: 'number', example: 0.69 },
+            surge_multiplier: { type: 'number', example: 1 },
+            batch_group_id: { type: 'string', nullable: true },
+            dispatch_strategy: { type: 'string', nullable: true, example: 'NEAREST' },
+            created_at: { type: 'integer' },
+            updated_at: { type: 'integer' },
+            accepted_at: { type: 'integer', nullable: true },
+            ready_at: { type: 'integer', nullable: true },
+            assigned_at: { type: 'integer', nullable: true },
+            picked_up_at: { type: 'integer', nullable: true },
+            delivered_at: { type: 'integer', nullable: true },
+            cancelled_at: { type: 'integer', nullable: true },
+            dispatch_history: { type: 'array', items: { $ref: '#/components/schemas/DispatchOffer' } },
+          },
+        },
+        User: {
+          type: 'object',
+          required: ['id', 'email', 'role', 'name'],
+          properties: {
+            id: { type: 'string', example: 'cust_9ccd177a0b87' },
+            email: { type: 'string', format: 'email', example: 'user@example.com' },
+            role: { type: 'string', enum: ['customer', 'restaurant', 'rider', 'admin'] },
+            name: { type: 'string', example: 'Alice' },
+          },
+        },
+        AuthResponse: {
+          type: 'object',
+          required: ['user', 'token'],
+          properties: {
+            user: { $ref: '#/components/schemas/User' },
+            token: { type: 'string', description: 'HS256 Bearer JWT token' },
+          },
+        },
+        CreateOrderRequest: {
+          type: 'object',
+          required: ['restaurant_id'],
+          description: 'Requires `restaurant_id` plus either non-empty `items` or a positive `total`.',
+          properties: {
+            restaurant_id: {
+              type: 'string',
+              description: 'Restaurant ID (`rest_...` returned by `POST /api/auth/register` or `POST /api/eval/actors`)',
+            },
+            items: { type: 'array', items: { $ref: '#/components/schemas/OrderItem' } },
+            total: { type: 'number', exclusiveMinimum: 0, example: 300 },
+            delivery_location: {
+              description: 'Optional dropoff coordinates (defaults to restaurant + 0.012 deg if omitted)',
+              allOf: [{ $ref: '#/components/schemas/Coordinates' }],
+            },
+          },
+        },
+        PaymentWebhookRequest: {
+          type: 'object',
+          required: ['id', 'type', 'data'],
+          properties: {
+            id: {
+              type: 'string',
+              description: 'Unique webhook event ID (e.g. `evt_swagger_1`). Re-sending the same ID returns `idempotent: true`.',
+              example: 'evt_swagger_1',
+            },
+            type: { type: 'string', enum: ['payment.succeeded', 'payment.failed'], example: 'payment.succeeded' },
+            data: {
+              type: 'object',
+              required: ['order_id'],
+              properties: {
+                order_id: {
+                  type: 'string',
+                  description: 'Order ID (`ord_...` returned by `POST /api/orders`)',
+                },
+                amount: { type: 'number', example: 300 },
+              },
+            },
+          },
+        },
+        PaymentWebhookResponse: {
+          type: 'object',
+          required: ['received', 'idempotent', 'event_id', 'order_id'],
+          properties: {
+            received: { type: 'boolean', example: true },
+            idempotent: {
+              type: 'boolean',
+              description: '`false` when processed for the first time; `true` when the same event `id` was already processed earlier',
+              example: false,
+            },
+            event_id: { type: 'string', example: 'evt_swagger_1' },
+            order_id: { type: 'string', example: 'ord_491cdfcd1964411e' },
+            payment_status: { type: 'string', enum: ['PENDING', 'SUCCEEDED', 'FAILED'], example: 'SUCCEEDED' },
+            message: { type: 'string', description: 'Included when `idempotent: true`' },
+          },
+        },
+        SupportAskRequest: {
+          type: 'object',
+          required: ['order_id', 'question'],
+          description: 'Requires `order_id` and at least one of `question`, `message`, or `query`.',
+          properties: {
+            order_id: {
+              type: 'string',
+              description: 'Order ID (`ord_...` returned by `POST /api/orders`)',
+            },
+            question: { type: 'string', example: 'Where is my order right now and what is my ETA?' },
+          },
+        },
+        SupportResponse: {
+          type: 'object',
+          required: [
+            'order_id',
+            'status',
+            'payment_status',
+            'answer',
+            'ai_provider',
+            'eta_seconds',
+            'eta_minutes',
+            'delay_classification',
+            'tool_calls',
+            'grounded',
+          ],
+          properties: {
+            order_id: { type: 'string' },
+            status: { type: 'string', enum: ['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED'] },
+            payment_status: { type: 'string', enum: ['PENDING', 'SUCCEEDED', 'FAILED'] },
+            answer: { type: 'string' },
+            ai_provider: { type: 'string', example: 'grounded-tool-engine' },
             eta_seconds: { type: 'integer' },
             eta_minutes: { type: 'integer' },
+            delay_classification: { type: 'object' },
+            tool_calls: { type: 'array', items: { type: 'object' } },
+            grounded: { type: 'boolean', example: true },
+          },
+        },
+        HealthResponse: {
+          type: 'object',
+          required: ['status', 'location_backend', 'online_riders', 'queue_pending', 'active_sse_streams', 'surge_multiplier'],
+          properties: {
+            status: { type: 'string', example: 'ok' },
+            location_backend: { type: 'string', example: 'redis-geo' },
+            online_riders: { type: 'integer', example: 2 },
+            queue_pending: { type: 'integer', example: 0 },
+            active_sse_streams: { type: 'integer', example: 0 },
+            surge_multiplier: { type: 'number', example: 1 },
           },
         },
       },
@@ -142,7 +352,12 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
         get: {
           tags: ['Ops'],
           summary: 'Service health check',
-          responses: { 200: { description: 'Service healthy' } },
+          responses: {
+            200: {
+              description: 'Service healthy',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/HealthResponse' } } },
+            },
+          },
         },
       },
       '/api/auth/register': {
@@ -161,15 +376,24 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
                     password: { type: 'string', minLength: 6 },
                     role: { type: 'string', enum: ['customer', 'restaurant', 'rider', 'admin'] },
                     name: { type: 'string' },
-                    lat: { type: 'number' },
-                    lng: { type: 'number' },
-                    capacity: { type: 'integer', default: 2 },
+                    lat: { type: 'number', description: 'Restaurant latitude (defaults to 12.9716 if omitted)' },
+                    lng: { type: 'number', description: 'Restaurant longitude (defaults to 77.5946 if omitted)' },
+                    capacity: { type: 'integer', default: 2, description: 'Rider max concurrent orders (1-10)' },
                   },
                 },
               },
             },
           },
-          responses: { 201: { description: 'Registered' }, 409: { description: 'Email exists' } },
+          responses: {
+            201: {
+              description: 'Registered',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/AuthResponse' } } },
+            },
+            409: {
+              description: 'Email exists',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+            },
+          },
         },
       },
       '/api/auth/login': {
@@ -191,138 +415,258 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
               },
             },
           },
-          responses: { 200: { description: 'JWT issued' }, 401: { description: 'Invalid credentials' } },
+          responses: {
+            200: {
+              description: 'JWT issued',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/AuthResponse' } } },
+            },
+            401: {
+              description: 'Invalid credentials',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+            },
+          },
         },
       },
       ...evalPaths,
-    '/api/orders': {
-      post: {
-        tags: ['Orders'],
-        summary: 'Create a new order (supports Idempotency-Key header)',
-        security: [{ bearerAuth: [] }],
-        parameters: [
-          { in: 'header', name: 'Idempotency-Key', schema: { type: 'string' }, required: false },
-        ],
-        requestBody: {
-          required: true,
-          content: {
-            'application/json': {
-              schema: {
-                type: 'object',
-                required: ['restaurant_id'],
-                properties: {
-                  restaurant_id: { type: 'string' },
-                  items: { type: 'array', items: { type: 'object' } },
-                  total: { type: 'number' },
-                  delivery_location: {
+      '/api/orders': {
+        post: {
+          tags: ['Orders'],
+          summary: 'Create a new order (supports Idempotency-Key header)',
+          description:
+            'Creates an order for the authenticated customer (or target `customer_id` if `admin`).\n\n' +
+            '**`Idempotency-Key` behavior:**\n' +
+            '- **First request** (or no `Idempotency-Key`): Creates a new order and returns `201`.\n' +
+            '- **Replayed request** (same `Idempotency-Key` + identical body): Returns the original order (`201`) with response header `Idempotent-Replayed: true` and does not create a duplicate.\n' +
+            '- **Conflicting reuse** (same `Idempotency-Key` + different body): Returns `409 IDEMPOTENCY_CONFLICT`.',
+          security: [{ bearerAuth: [] }],
+          parameters: [
+            {
+              in: 'header',
+              name: 'Idempotency-Key',
+              schema: { type: 'string' },
+              required: false,
+              description: 'Optional unique key per order attempt to safely retry without creating duplicates',
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/CreateOrderRequest' },
+              },
+            },
+          },
+          responses: {
+            201: {
+              description:
+                'Order created (or original order returned with `Idempotent-Replayed: true` header when replayed with the same `Idempotency-Key`)',
+              headers: {
+                'Idempotent-Replayed': {
+                  schema: { type: 'string', example: 'true' },
+                  description: 'Present and set to `true` when returning a previously created order for a repeated `Idempotency-Key`',
+                },
+              },
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/Order' } } },
+            },
+            409: {
+              description: 'Idempotency conflict (same `Idempotency-Key` reused with a different request body)',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+            },
+          },
+        },
+      },
+      '/api/orders/{id}': {
+        get: {
+          tags: ['Orders'],
+          summary: 'Fetch order details, status, rider location, and ETA',
+          security: [{ bearerAuth: [] }],
+          parameters: [
+            {
+              in: 'path',
+              name: 'id',
+              required: true,
+              schema: { type: 'string' },
+              description: 'Order ID (`ord_...` returned by `POST /api/orders`)',
+            },
+          ],
+          responses: {
+            200: {
+              description: 'Order details',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/Order' } } },
+            },
+            404: {
+              description: 'Not found',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+            },
+          },
+        },
+      },
+      '/api/orders/{id}/status': {
+        post: {
+          tags: ['Orders'],
+          summary: 'Transition order state (PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED / CANCELLED)',
+          security: [{ bearerAuth: [] }],
+          parameters: [
+            {
+              in: 'path',
+              name: 'id',
+              required: true,
+              schema: { type: 'string' },
+              description: 'Order ID (`ord_...` returned by `POST /api/orders`)',
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['status'],
+                  properties: {
+                    status: {
+                      type: 'string',
+                      enum: ['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED'],
+                    },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: 'Status updated',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/Order' } } },
+            },
+            409: {
+              description: 'Illegal transition or payment required',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+            },
+          },
+        },
+      },
+      '/api/orders/{id}/track': {
+        get: {
+          tags: ['Tracking'],
+          summary: 'Subscribe to live SSE stream of order status, rider location, and ETA',
+          security: [{ bearerAuth: [] }],
+          parameters: [
+            {
+              in: 'path',
+              name: 'id',
+              required: true,
+              schema: { type: 'string' },
+              description: 'Order ID (`ord_...` returned by `POST /api/orders`)',
+            },
+          ],
+          responses: { 200: { description: 'text/event-stream SSE stream' } },
+        },
+      },
+      '/api/riders/{id}/location': {
+        post: {
+          tags: ['Riders'],
+          summary: 'Ingest rider GPS ping (5s cadence); marks rider online and pushes live tracking ETA',
+          security: [{ bearerAuth: [] }],
+          parameters: [
+            {
+              in: 'path',
+              name: 'id',
+              required: true,
+              schema: { type: 'string' },
+              description: 'Rider ID (`rid_...` returned by `POST /api/auth/register` or `POST /api/eval/actors`; must match your Rider JWT unless admin)',
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['lat', 'lng'],
+                  properties: {
+                    lat: { type: 'number', example: 12.9718 },
+                    lng: { type: 'number', example: 77.595 },
+                    speed_kmh: { type: 'number', example: 25 },
+                    heading: { type: 'number', minimum: 0, maximum: 360 },
+                    accuracy_m: { type: 'number', minimum: 0 },
+                  },
+                },
+              },
+            },
+          },
+          responses: { 200: { description: 'Location ingested' } },
+        },
+      },
+      '/api/riders/{id}/offers': {
+        get: {
+          tags: ['Dispatch'],
+          summary: 'List active pending dispatch offers for a rider',
+          security: [{ bearerAuth: [] }],
+          parameters: [
+            {
+              in: 'path',
+              name: 'id',
+              required: true,
+              schema: { type: 'string' },
+              description: 'Rider ID (`rid_...` returned by `POST /api/auth/register` or `POST /api/eval/actors`; must match your Rider JWT unless admin)',
+            },
+          ],
+          responses: {
+            200: {
+              description: 'Active offers list',
+              content: {
+                'application/json': {
+                  schema: {
                     type: 'object',
-                    properties: { lat: { type: 'number' }, lng: { type: 'number' } },
+                    required: ['offers'],
+                    properties: {
+                      offers: { type: 'array', items: { $ref: '#/components/schemas/DispatchOffer' } },
+                    },
                   },
                 },
               },
             },
           },
         },
-        responses: {
-          201: { description: 'Order created' },
-          409: { description: 'Idempotency conflict' },
-        },
       },
-    },
-    '/api/orders/{id}': {
-      get: {
-        tags: ['Orders'],
-        summary: 'Fetch order details, status, rider location, and ETA',
-        security: [{ bearerAuth: [] }],
-        parameters: [{ in: 'path', name: 'id', required: true, schema: { type: 'string' } }],
-        responses: { 200: { description: 'Order details' }, 404: { description: 'Not found' } },
-      },
-    },
-    '/api/orders/{id}/status': {
-      post: {
-        tags: ['Orders'],
-        summary: 'Transition order state (PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED / CANCELLED)',
-        security: [{ bearerAuth: [] }],
-        parameters: [{ in: 'path', name: 'id', required: true, schema: { type: 'string' } }],
-        requestBody: {
-          required: true,
-          content: {
-            'application/json': {
-              schema: {
-                type: 'object',
-                required: ['status'],
-                properties: {
-                  status: {
-                    type: 'string',
-                    enum: ['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED'],
-                  },
-                },
-              },
+      '/api/riders/{id}/offers/{offerId}/accept': {
+        post: {
+          tags: ['Dispatch'],
+          summary: 'Atomically accept a pending dispatch offer within its 30s window',
+          security: [{ bearerAuth: [] }],
+          parameters: [
+            {
+              in: 'path',
+              name: 'id',
+              required: true,
+              schema: { type: 'string' },
+              description: 'Rider ID (`rid_...` of the rider accepting the offer)',
+            },
+            {
+              in: 'path',
+              name: 'offerId',
+              required: true,
+              schema: { type: 'string' },
+              description: 'Dispatch Offer ID (`off_...` returned as `offers[].offer_id` from `GET /api/riders/{id}/offers`)',
+            },
+          ],
+          responses: {
+            200: { description: 'Offer accepted' },
+            409: {
+              description: 'Expired or conflict',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
             },
           },
         },
-        responses: { 200: { description: 'Status updated' }, 409: { description: 'Illegal transition' } },
       },
-    },
-    '/api/orders/{id}/track': {
-      get: {
-        tags: ['Tracking'],
-        summary: 'Subscribe to live SSE stream of order status, rider location, and ETA',
-        security: [{ bearerAuth: [] }],
-        parameters: [{ in: 'path', name: 'id', required: true, schema: { type: 'string' } }],
-        responses: { 200: { description: 'text/event-stream SSE stream' } },
-      },
-    },
-    '/api/riders/{id}/location': {
-      post: {
-        tags: ['Riders'],
-        summary: 'Ingest rider GPS ping (5s cadence); marks rider online and pushes live tracking ETA',
-        security: [{ bearerAuth: [] }],
-        parameters: [{ in: 'path', name: 'id', required: true, schema: { type: 'string' } }],
-        requestBody: {
-          required: true,
-          content: {
-            'application/json': {
-              schema: {
-                type: 'object',
-                required: ['lat', 'lng'],
-                properties: {
-                  lat: { type: 'number' },
-                  lng: { type: 'number' },
-                  speed_kmh: { type: 'number' },
-                },
-              },
-            },
-          },
-        },
-        responses: { 200: { description: 'Location ingested' } },
-      },
-    },
-    '/api/riders/{id}/offers': {
-      get: {
-        tags: ['Dispatch'],
-        summary: 'List active pending dispatch offers for a rider',
-        security: [{ bearerAuth: [] }],
-        parameters: [{ in: 'path', name: 'id', required: true, schema: { type: 'string' } }],
-        responses: { 200: { description: 'Active offers list' } },
-      },
-    },
-    '/api/riders/{id}/offers/{offerId}/accept': {
-      post: {
-        tags: ['Dispatch'],
-        summary: 'Atomically accept a pending dispatch offer within its 30s window',
-        security: [{ bearerAuth: [] }],
-        parameters: [
-          { in: 'path', name: 'id', required: true, schema: { type: 'string' } },
-          { in: 'path', name: 'offerId', required: true, schema: { type: 'string' } },
-        ],
-        responses: { 200: { description: 'Offer accepted' }, 409: { description: 'Expired or conflict' } },
-      },
-    },
       '/api/payments/webhook': {
         post: {
           tags: ['Payments'],
           summary: 'Receive signed payment provider webhook (HMAC-SHA256 verified & idempotent)',
+          description:
+            'Verifies the raw-body HMAC-SHA256 `X-Signature` header and processes payment events idempotently.\n\n' +
+            '**Response `idempotent` field:**\n' +
+            '- `idempotent: false` — First time this webhook event `id` (`evt_...`) was received; order `payment_status` was updated and recorded.\n' +
+            '- `idempotent: true` — Duplicate/replayed webhook event `id`; already processed earlier, so no duplicate update was applied.',
           parameters: [
             {
               in: 'header',
@@ -342,30 +686,32 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
             required: true,
             content: {
               'application/json': {
-                schema: {
-                  type: 'object',
-                  required: ['id', 'type', 'data'],
-                  properties: {
-                    id: { type: 'string', example: 'evt_swagger_1' },
-                    type: { type: 'string', enum: ['payment.succeeded', 'payment.failed'], example: 'payment.succeeded' },
-                    data: {
-                      type: 'object',
-                      required: ['order_id', 'amount'],
-                      properties: {
-                        order_id: { type: 'string' },
-                        amount: { type: 'number', example: 300 },
-                      },
-                    },
-                  },
-                },
+                schema: { $ref: '#/components/schemas/PaymentWebhookRequest' },
               },
             },
           },
           responses: {
-            200: { description: 'Webhook processed' },
-            400: { description: 'Validation error or amount mismatch' },
-            401: { description: 'Invalid or missing signature' },
-            404: { description: 'Order not found' },
+            200: {
+              description:
+                'Webhook processed (`idempotent: false` = newly applied, `idempotent: true` = duplicate event already processed)',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/PaymentWebhookResponse' },
+                },
+              },
+            },
+            400: {
+              description: 'Validation error or amount mismatch',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+            },
+            401: {
+              description: 'Invalid or missing signature',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+            },
+            404: {
+              description: 'Order not found',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } },
+            },
           },
         },
       },
@@ -378,18 +724,16 @@ export function buildOpenApiSpec({ enableEvalHooks = true } = {}) {
             required: true,
             content: {
               'application/json': {
-                schema: {
-                  type: 'object',
-                  required: ['order_id'],
-                  properties: {
-                    order_id: { type: 'string' },
-                    question: { type: 'string' },
-                  },
-                },
+                schema: { $ref: '#/components/schemas/SupportAskRequest' },
               },
             },
           },
-          responses: { 200: { description: 'Grounded support response' } },
+          responses: {
+            200: {
+              description: 'Grounded support response',
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/SupportResponse' } } },
+            },
+          },
         },
       },
     },

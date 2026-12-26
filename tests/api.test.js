@@ -459,6 +459,16 @@ describe('Tomato Live Express API (M1, M2, M6, M7, Docs, Rate Limit)', () => {
       (p) => p.name === 'X-Signature'
     );
     assert.equal(sigParam.example, 'auto');
+    assert.ok(spec.paths['/api/payments/webhook'].post.description.includes('idempotent: false'));
+    assert.ok(spec.paths['/api/payments/webhook'].post.description.includes('idempotent: true'));
+    assert.ok(spec.paths['/api/orders'].post.description.includes('Idempotent-Replayed: true'));
+    assert.ok(spec.paths['/api/orders/{id}'].get.parameters[0].description.includes('ord_'));
+    assert.ok(spec.paths['/api/riders/{id}/offers/{offerId}/accept'].post.parameters[1].description.includes('off_'));
+    assert.ok(spec.components.schemas.Order.required.includes('payment_status'));
+    assert.ok(spec.components.schemas.ErrorResponse.required.includes('error'));
+    assert.ok(spec.components.schemas.PaymentWebhookResponse.required.includes('idempotent'));
+    assert.ok(spec.components.schemas.AuthResponse.required.includes('token'));
+    assert.ok(spec.components.schemas.SupportResponse.required.includes('grounded'));
 
     const initJs = await (await fetch(`${baseUrl}/docs/swagger-ui-init.js`)).text();
     assert.ok(initJs.includes('/api/eval/sign-webhook'));
