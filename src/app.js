@@ -30,6 +30,7 @@ export async function buildApp(configOverrides = {}) {
   const config = loadConfig(configOverrides);
   const app = express();
   app.set('etag', false);
+  app.set('trust proxy', 1);
 
   app.use(cors());
 

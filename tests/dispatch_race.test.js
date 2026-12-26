@@ -761,4 +761,211 @@ describe('G1 Dispatch Race, Timeout Rollover, Offline Detection & Live SSE Track
       await ctx.close();
     }
   });
+
+  it('prevents double assignment across concurrent dispatch workers, cross-rider races, capacity races, and cancel-vs-accept races', async () => {
+    const ctx = await buildApp({
+      nodeEnv: 'test',
+      dbPath: ':memory:',
+      paymentWebhookSecret: WEBHOOK_SECRET,
+      rateLimitEnabled: false,
+      enableEvalHooks: true,
+      offerTimeoutMs: 350,
+      dispatchPollIntervalMs: 60,
+    });
+    const server = await ctx.listen(0, '127.0.0.1');
+    const addr = server.address();
+    assert(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const evalRes = await (
+        await fetch(`${baseUrl}/api/eval/actors`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            riders: 2,
+            restaurants: 1,
+            customers: 1,
+            near: { lat: 12.9716, lng: 77.5946 },
+            rider_capacity: 2,
+          }),
+        })
+      ).json();
+      const rest = evalRes.restaurants[0];
+      const cust = evalRes.customers[0];
+      const [r1, r2] = evalRes.riders;
+
+      await fetch(`${baseUrl}/api/riders/${r1.id}/location`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${r1.token}` },
+        body: JSON.stringify({ lat: rest.lat, lng: rest.lng }),
+      });
+      await fetch(`${baseUrl}/api/riders/${r2.id}/location`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${r2.token}` },
+        body: JSON.stringify({ lat: rest.lat + 0.005, lng: rest.lng + 0.005 }),
+      });
+
+      // 1) Parallel dispatchOrder() worker calls on the same order -> strictly 1 PENDING offer
+      const orderRace = await createPaidReadyOrder(
+        baseUrl,
+        cust.token,
+        rest.id,
+        rest.token,
+        { lat: rest.lat + 0.01, lng: rest.lng + 0.01 },
+        'multi_worker_race_1'
+      );
+      await Promise.all([
+        ctx.dispatchWorker.dispatchOrder(orderRace),
+        ctx.dispatchWorker.dispatchOrder(orderRace),
+        ctx.dispatchWorker.dispatchOrder(orderRace),
+        ctx.dispatchWorker.dispatchOrder(orderRace),
+      ]);
+      const pendingCount = ctx.appDb.db
+        .prepare(`SELECT COUNT(*) as cnt FROM dispatch_offers WHERE order_id = ? AND status = 'PENDING'`)
+        .get(orderRace).cnt;
+      assert.equal(pendingCount, 1);
+
+      const r1Offer1 = (
+        await (
+          await fetch(`${baseUrl}/api/riders/${r1.id}/offers`, {
+            headers: { Authorization: `Bearer ${r1.token}` },
+          })
+        ).json()
+      ).offers[0];
+      assert.ok(r1Offer1);
+
+      // 2) Cross-rider race: wait for r1 offer to roll over to r2, then r1 & r2 race to accept simultaneously
+      await sleep(450);
+      const r2Offer1 = (
+        await (
+          await fetch(`${baseUrl}/api/riders/${r2.id}/offers`, {
+            headers: { Authorization: `Bearer ${r2.token}` },
+          })
+        ).json()
+      ).offers[0];
+      assert.ok(r2Offer1);
+
+      const [r1RaceRes, r2RaceRes] = await Promise.all([
+        fetch(`${baseUrl}/api/riders/${r1.id}/offers/${r1Offer1.offer_id}/accept`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${r1.token}` },
+        }),
+        fetch(`${baseUrl}/api/riders/${r2.id}/offers/${r2Offer1.offer_id}/accept`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${r2.token}` },
+        }),
+      ]);
+      assert.equal(r1RaceRes.status, 409);
+      assert.equal(r2RaceRes.status, 200);
+      assert.equal((await r1RaceRes.json()).error.code, 'OFFER_EXPIRED');
+
+      const orderRow = ctx.appDb.db
+        .prepare(`SELECT assigned_rider_id FROM orders WHERE id = ?`)
+        .get(orderRace);
+      assert.equal(orderRow.assigned_rider_id, r2.id);
+
+      // 3) Cancel-vs-Accept race: create order, get offer for r1, then race customer CANCEL vs r1 ACCEPT
+      const orderCancelRace = await createPaidReadyOrder(
+        baseUrl,
+        cust.token,
+        rest.id,
+        rest.token,
+        { lat: rest.lat + 0.012, lng: rest.lng + 0.012 },
+        'cancel_accept_race_1'
+      );
+      await sleep(120);
+      const cancelOffers = (
+        await (
+          await fetch(`${baseUrl}/api/riders/${r1.id}/offers`, {
+            headers: { Authorization: `Bearer ${r1.token}` },
+          })
+        ).json()
+      ).offers;
+      assert.equal(cancelOffers.length, 1);
+
+      const [cancelRes, acceptCancelRes] = await Promise.all([
+        fetch(`${baseUrl}/api/orders/${orderCancelRace}/status`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust.token}` },
+          body: JSON.stringify({ status: 'CANCELLED' }),
+        }),
+        fetch(`${baseUrl}/api/riders/${r1.id}/offers/${cancelOffers[0].offer_id}/accept`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${r1.token}` },
+        }),
+      ]);
+      assert.equal(cancelRes.status, 200);
+      // Either cancel won first (accept gets 409) or accept won first and cancel cleaned up r1's active_orders_count!
+      assert.ok([200, 409].includes(acceptCancelRes.status));
+      const finalCancelOrder = ctx.appDb.db
+        .prepare(`SELECT status FROM orders WHERE id = ?`)
+        .get(orderCancelRace);
+      assert.equal(finalCancelOrder.status, 'CANCELLED');
+      const r1Final = ctx.appDb.db
+        .prepare(`SELECT active_orders_count FROM riders WHERE id = ?`)
+        .get(r1.id);
+      assert.equal(r1Final.active_orders_count, 0, 'Cancelled order must never leak rider capacity');
+
+      // 4) Parallel capacity saturation race: 3 free rider slots (r1=2, r2=1) vs 4 concurrent READY orders
+      const capOrderIds = await Promise.all(
+        [0, 1, 2, 3].map((i) =>
+          createPaidReadyOrder(
+            baseUrl,
+            cust.token,
+            rest.id,
+            rest.token,
+            { lat: rest.lat + 0.01 + i * 0.0005, lng: rest.lng + 0.01 },
+            `cap_sat_race_${i}`
+          )
+        )
+      );
+      await sleep(220);
+
+      const [r1CapOffers, r2CapOffers] = await Promise.all([
+        fetch(`${baseUrl}/api/riders/${r1.id}/offers`, {
+          headers: { Authorization: `Bearer ${r1.token}` },
+        }).then((r) => r.json()),
+        fetch(`${baseUrl}/api/riders/${r2.id}/offers`, {
+          headers: { Authorization: `Bearer ${r2.token}` },
+        }).then((r) => r.json()),
+      ]);
+      const acceptCalls = [
+        ...r1CapOffers.offers.map((o) =>
+          fetch(`${baseUrl}/api/riders/${r1.id}/offers/${o.offer_id}/accept`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${r1.token}` },
+          })
+        ),
+        ...r2CapOffers.offers.map((o) =>
+          fetch(`${baseUrl}/api/riders/${r2.id}/offers/${o.offer_id}/accept`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${r2.token}` },
+          })
+        ),
+      ];
+      const capResults = await Promise.all(acceptCalls);
+      assert.equal(
+        capResults.filter((r) => r.status === 200).length,
+        3,
+        'All 3 free rider slots should fill concurrently without conflict'
+      );
+
+      const ridersAfter = ctx.appDb.db
+        .prepare(`SELECT id, active_orders_count, capacity FROM riders WHERE id IN (?, ?)`)
+        .all(r1.id, r2.id);
+      for (const rd of ridersAfter) {
+        assert.equal(rd.active_orders_count, rd.capacity);
+      }
+
+      const assignedCapOrders = ctx.appDb.db
+        .prepare(
+          `SELECT id, assigned_rider_id FROM orders WHERE id IN (?, ?, ?, ?) AND assigned_rider_id IS NOT NULL`
+        )
+        .all(...capOrderIds);
+      assert.equal(assignedCapOrders.length, 3, '4th order must wait rather than exceeding rider capacity');
+    } finally {
+      await ctx.close();
+    }
+  });
 });

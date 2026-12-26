@@ -21,7 +21,9 @@ export class RateLimiter {
   getLimitForPath(url) {
     if (
       (url.startsWith('/api/riders/') && url.endsWith('/location')) ||
-      url === '/api/eval/shared-fleet/state'
+      url === '/api/eval/shared-fleet/state' ||
+      url === '/api/payments/webhook' ||
+      url === '/api/eval/actors'
     ) {
       return this.maxRequests * 5;
     }

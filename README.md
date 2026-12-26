@@ -90,21 +90,32 @@ docker compose up --build
 
 ## Environment Variables (`.env.example`)
 All configuration flags live in [`.env.example`](.env.example):
-- `PORT`: Server port (default `3000`).
+- `PORT`, `HOST`: Server port (default `3000`) and bind host (`0.0.0.0`).
 - `JWT_SECRET`: Secret used to sign role JWT tokens.
-- `PAYMENT_WEBHOOK_SECRET`: Set to `whsec_aiopen_r2_test` for signed payment webhook verification.
+- `PAYMENT_WEBHOOK_SECRET`: Set to `whsec_aiopen_r2_test` for signed payment webhook verification (`WEBHOOK_TOLERANCE_SECONDS=300` replay window).
 - `ENABLE_EVAL_HOOKS`: Set to `true` to enable `POST /api/eval/actors` for automated evaluation.
 - `REDIS_URL`: Optional Redis connection string (`redis://...`) for Redis GEO rider tracking (falls back to in-memory spatial grid when unset).
-- `SQLITE_PATH`: Path to the SQLite database file (`./data/tomato.db`).
+- `DB_PATH`: Path to the SQLite WAL database file (default `./data/tomato_live.db`).
 - `OFFER_TIMEOUT_MS`: Time a rider has to accept an offer (default `30000` ms / 30 seconds).
 - `RIDER_OFFLINE_TTL_MS`: Time before a silent rider goes offline (default `60000` ms / 60 seconds).
-- `DISPATCH_RADIUS_KM`: Search radius for nearest riders (default `5` km).
-- `RATE_LIMIT_ENABLED`, `RATE_LIMIT_WINDOW_MS`, `RATE_LIMIT_MAX_REQUESTS`: API rate limiting settings.
+- `DISPATCH_SEARCH_RADII_KM`: Expanding search radii in km for nearest riders (default `3,6,12,25`), polled every `DISPATCH_POLL_INTERVAL_MS` (`500` ms).
+- `RATE_LIMIT_ENABLED`, `RATE_LIMIT_WINDOW_MS`, `RATE_LIMIT_MAX_REQUESTS`: API rate limiting settings (`600` req/min default; `5x` ceiling for rider GPS pings & payment webhooks).
 - `GEMINI_API_KEY`: Optional Gemini API key for AI Support (falls back to the grounded tool-calling engine if empty).
 
 ## Test Logins & Demo Access
-- **Interactive UI**: Open the app in any browser (including incognito). It automatically initializes a shared demo fleet of 8 riders and 3 restaurants so you can pin a location, place an order, pay, mark ready, accept as a rider, drive to pickup/dropoff, and ask AI Support without manual login.
-- **API / Automated Tests (`POST /api/eval/actors`)**: When `ENABLE_EVAL_HOOKS=true`, call `POST /api/eval/actors` with `{"riders": n, "restaurants": n, "customers": n, "near": {"lat", "lng"}, "rider_capacity": 2}` to generate ready-to-use JWT tokens and IDs for every role (`customer`, `restaurant`, `rider`).
+- **Interactive UI (Zero-Login Demo)**: Open `/` in any browser (including incognito). It automatically connects via `POST /api/eval/shared-fleet` to a shared city fleet of 8 riders and 3 restaurants so you can pin a location, place an order, pay, mark ready, accept as a rider, drive to pickup/dropoff, and ask AI Support right away.
+- **API Test Credentials (`POST /api/auth/register` & `POST /api/auth/login`)**: No hardcoded admin backdoor is seeded in production; create or log in with any role (`customer`, `restaurant`, `rider`, `admin`) to get a signed JWT:
+  ```bash
+  curl -X POST http://localhost:3000/api/auth/register \
+    -H "Content-Type: application/json" \
+    -d '{"email":"customer1@tomato.test","password":"Password123!","role":"customer","name":"Demo Customer"}'
+  ```
+- **Automated Test Hook (`POST /api/eval/actors`)**: When `ENABLE_EVAL_HOOKS=true`, generate ready-to-use actors and JWT tokens for every role in one call:
+  ```bash
+  curl -X POST http://localhost:3000/api/eval/actors \
+    -H "Content-Type: application/json" \
+    -d '{"riders":3,"restaurants":1,"customers":1,"near":{"lat":12.9716,"lng":77.5946},"rider_capacity":2}'
+  ```
 - **Role-Based Auth (`M1`)**: All protected endpoints accept `Authorization: Bearer <token>` JWTs for `customer`, `restaurant`, `rider`, and `admin` roles.
 
 ## Feature Status
